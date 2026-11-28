@@ -1,0 +1,41 @@
+# Configuration file for `prek`, a git hook framework written in Rust.
+# See https://prek.j178.dev for more information.
+#:schema https://www.schemastore.org/prek.json
+
+fail_fast = true
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "trailing-whitespace" },
+  { id = "mixed-line-ending" },
+  { id = "check-yaml" },
+  { id = "check-toml" },
+  { id = "end-of-file-fixer" },
+]
+
+[[repos]]
+repo = "https://github.com/crate-ci/typos"
+rev = "276087d9a4f06398b3e04825487805e2d7375888"  # frozen: v1.52.2
+hooks = [{ id = "typos" }]
+
+[[repos]]
+repo = "https://github.com/executablebooks/mdformat"
+rev = "82912cdaea4fb830f751504486a7879c70526547"  # frozen: 1.0.0
+hooks = [{ id = "mdformat", language = "python", args = ["--number", "--compact-tables", "--align-semantic-breaks-in-lists"], additional_dependencies = [
+  "mdformat-frontmatter==2.1.2",
+  "mdformat-mkdocs==5.2.1",
+  "mdformat-simple-breaks==0.1.0",
+] }]
+
+[[repos]]
+repo = "https://github.com/python-jsonschema/check-jsonschema"
+rev = "a76b92851fc9eede9f9bc4073eb55202f34eb0df"  # frozen: 0.39.0
+hooks = [{ id = "check-metaschema", files = { glob = ["prek.schema.json", "prek-hooks.schema.json"] } }, { id = "check-github-workflows" }, { id = "check-renovate", additional_dependencies = ["json5"] }]
+
+[[repos]]
+repo = "https://github.com/tombi-toml/tombi-pre-commit"
+rev = "6f428aba5ced98b5a579ff23cab6b39822b4347d"  # frozen: v1.11.2
+hooks = [
+  { id = "tombi-format", args = ["--offline"], files = '\.toml$' },
+]
