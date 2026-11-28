@@ -1,0 +1,23 @@
+[tasks.deploy]
+description = "Deploy Magpie as a single-volume Machine with auto-suspend enabled"
+run = "fly deploy --ha=false"
+
+[tasks.status]
+description = "Show Machine status and allocated IPs"
+run = "fly status && fly ips list"
+
+[tasks.logs]
+description = "Stream Fly Machine logs"
+run = "fly logs"
+
+[tasks.ssh]
+description = "Open shell in the Magpie Machine"
+run = "fly ssh console"
+
+[tasks.gateway-key]
+description = "Create a Magpie gateway key for remote or Fly 6ON clients"
+run = 'fly ssh console -C "magpie gateway-key add remote"'
+
+[tasks.flycast]
+description = "Allocate a private Flycast IPv6 address for 6ON auto-start access"
+run = "fly ips allocate-v6 --private"

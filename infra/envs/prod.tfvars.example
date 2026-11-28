@@ -1,0 +1,4 @@
+# Copy to envs/prod.tfvars (gitignored) and fill in real values:
+#   cp envs/prod.tfvars.example envs/prod.tfvars
+#   openssl rand -hex 32
+MAGPIE_WEB_KEY = "replace-with-a-random-string-of-at-least-16-chars"
