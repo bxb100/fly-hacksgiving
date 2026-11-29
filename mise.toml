@@ -7,28 +7,20 @@ config_roots = ["services/*", "infra"]
 _.file = ".env"
 
 [tasks."fly:token:create"]
-description = "Create a Fly org token and write it to .env as FLY_API_TOKEN"
-confirm = "This is a destructive action that will overwrite your existing FLY_API_TOKEN in .env."
-run = '''
-set -eu
-org="${FLY_ORG:-personal}"
-expiry="${FLY_TOKEN_EXPIRY:-2160h}"
-name="${FLY_TOKEN_NAME:-tofu}"
-token="$(fly tokens create org -o "$org" -x "$expiry" -n "$name")"
-tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT
-if [ -f .env ]; then
-  grep -v '^FLY_API_TOKEN=' .env > "$tmp" || true
-fi
-printf 'FLY_API_TOKEN="%s"\n' "$token" >> "$tmp"
-mv "$tmp" .env
-chmod 600 .env
-printf 'Saved FLY_API_TOKEN to .env (org=%s, expiry=%s, name=%s)\n' "$org" "$expiry" "$name"
+description = "Create a Fly org token and print it to stdout"
+usage = '''
+flag "-o --org <org>" help="Fly organization slug" env="FLY_ORG" default="personal"
+flag "-x --expiry <expiry>" help="Token expiry duration" env="FLY_TOKEN_EXPIRY" default="2160h"
+flag "-n --name <name>" help="Token name" env="FLY_TOKEN_NAME" default="tofu"
 '''
+run = 'fly tokens create org -o "${usage_org}" -x "${usage_expiry}" -n "${usage_name}"'
 
 [tasks."fly:token:list"]
 description = "List org tokens with expiry and revocation status"
-run = 'fly tokens list --scope org -o "${FLY_ORG:-personal}"'
+usage = '''
+flag "-o --org <org>" help="Fly organization slug" env="FLY_ORG" default="personal"
+'''
+run = 'fly tokens list --scope org -o "${usage_org}"'
 
 [tasks."stack:up"]
 description = "Provision infra then deploy Magpie and pi-bot (first-time bootstrap)"

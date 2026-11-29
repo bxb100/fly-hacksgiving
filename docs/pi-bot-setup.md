@@ -8,9 +8,14 @@ Deploy `services/pi-bot` on Fly.io to run a `@bot` coding agent backed by **Fly 
     - Private Flycast IPv6 allocated (`mise run flycast` in `services/magpie`) so `http://magpie-gateway.flycast` reaches the gateway over Fly 6ON (`fdaa::/16`).
     - `ingress-guard` active so Web UI (`3430`) remains reachable via `MAGPIE_WEB_KEY` while `/v1/*` and `/mcp/*` API routes are restricted to `MAGPIE_API_ALLOW_CIDRS` (`fdaa::/16,127.0.0.0/8,::1/128`), and `:3425` serves LAN/6PN API traffic (`MAGPIE_ALLOW_IPS="fdaa::/16"`).
     - An enabled gateway key (`sk-magpie-key-...`).
-2. A Fly.io organization with Sprites enabled (`SPRITES_TOKEN`) and Sprites Fly6ON enabled when reaching `http://magpie-gateway.flycast` from Sprites.
+2. A Fly.io organization with Sprites enabled (`SPRITES_TOKEN`, see [Generating `SPRITES_TOKEN`](#generating-sprites_token)) and Sprites Fly6ON enabled when reaching `http://magpie-gateway.flycast` from Sprites.
 3. A GitHub App installed on target repositories.
 4. A **GitHub Sprites Connector** configured at your Fly organization level with an access policy allowing `pi-*` Sprites to call GitHub API routes.
+
+### Generating `SPRITES_TOKEN`
+
+- **Web Dashboard**: Generate a Sprites access token at `https://fly.io/dashboard/<org-slug>/sprites/tokens` (or `https://sprites.dev/account`), optionally scoped with an expiry date, a `pi-*` Sprite name prefix, or a max Sprite limit.
+- **Deploy Secret**: Copy the generated `SPRITES_TOKEN` into `pi_bot_secrets.SPRITES_TOKEN` in `infra/envs/prod.tfvars` before running OpenTofu `apply`.
 
 ## 2. Renovate-Style Repository Configuration (`.github/magpie.yaml`)
 
