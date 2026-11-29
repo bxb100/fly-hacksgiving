@@ -90,6 +90,30 @@ func extractClientIP(r *http.Request) (netip.Addr, bool) {
 	return addr.WithZone("").Unmap(), true
 }
 
+func isPrivateFlyHost(host string) bool {
+	trimmed := strings.TrimSpace(host)
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		trimmed = h
+	} else {
+		trimmed = strings.Trim(trimmed, "[]")
+	}
+	trimmed = strings.TrimRight(strings.ToLower(trimmed), ".")
+	return strings.HasSuffix(trimmed, ".flycast") || strings.HasSuffix(trimmed, ".internal")
+}
+
+func shouldRedirectToHTTPS(r *http.Request, clientIP netip.Addr, clientIPOK bool, allowedCIDRs []netip.Prefix) bool {
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "http") {
+		return false
+	}
+	if clientIPOK && isIPAllowed(clientIP, allowedCIDRs) {
+		return false
+	}
+	if r.Host == "" || strings.ContainsAny(r.Host, "\r\n \t") || isPrivateFlyHost(r.Host) {
+		return false
+	}
+	return true
+}
+
 func isIPAllowed(addr netip.Addr, prefixes []netip.Prefix) bool {
 	if !addr.IsValid() {
 		return false
@@ -129,12 +153,17 @@ func newReverseProxy(target *url.URL, forwardClientIP string) *httputil.ReverseP
 func NewGuardHandler(cfg GuardConfig) http.Handler {
 	webProxy := newReverseProxy(cfg.WebUpstream, "")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clientIP, ok := extractClientIP(r)
 		if !isAPIPath(r.URL.Path) {
+			if shouldRedirectToHTTPS(r, clientIP, ok, cfg.AllowedCIDRs) {
+				target := "https://" + r.Host + r.URL.RequestURI()
+				http.Redirect(w, r, target, http.StatusMovedPermanently)
+				return
+			}
 			webProxy.ServeHTTP(w, r)
 			return
 		}
 
-		clientIP, ok := extractClientIP(r)
 		if !ok || !isIPAllowed(clientIP, cfg.AllowedCIDRs) {
 			log.Printf("ingress-guard refused API %s %s from %q (Fly-Client-IP=%q)",
 				r.Method, r.URL.Path, r.RemoteAddr, r.Header.Get("Fly-Client-IP"))

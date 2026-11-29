@@ -29,6 +29,7 @@ Technical reference verified against `yetone/magpie` (`Dockerfile`, `internal/gu
 - `auto_stop_machines = "suspend"` pauses idle Machines into Firecracker memory snapshots and wakes them in hundreds of milliseconds on incoming Fly Proxy traffic (`auto_start_machines = true`, `min_machines_running = 0`).
 - Suspension requires `<= 2 GB` memory (`memory = "1gb"`) and no swap (`swap_size_mb` unset). Switch to `"stop"` for full shutdowns with `SIGTERM` drain.
 - **Fly 6ON auto-start**: Direct `*.internal` 6ON traffic bypasses Fly Proxy and cannot wake a suspended/stopped Machine. Allocate a private Flycast IPv6 address (`fly ips allocate-v6 --private`) so sibling Fly apps wake the Machine via `http://magpie-gateway.flycast`.
+- **Disable `force_https` for Flycast**: Keep `force_https = false` in `[http_service]` so Fly Proxy does not redirect `http://<app>.flycast` to `https://<app>.flycast` (private `.flycast` hostnames have no TLS certificate and fail TLS handshakes with `ECONNRESET`). Instead, `ingress-guard` checks `X-Forwarded-Proto: http` and redirects only public Web UI requests (`*.fly.dev`) to `https://`, while private `*.flycast` / `*.internal` and `fdaa::/16` traffic remains plain HTTP.
 
 ## 5. Dual-Stack Binding & Security Caveats
 

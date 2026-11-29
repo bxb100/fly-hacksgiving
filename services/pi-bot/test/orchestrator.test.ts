@@ -156,6 +156,10 @@ class FakeSprite implements SpriteInstance {
       ...(options?.env ? { env: options.env } : {}),
     });
 
+    if (!args.includes("run-task")) {
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+
     const taskRaw = this.files.get("/var/lib/pi-bot/task.json")?.toString("utf8");
     const task = taskRaw ? (JSON.parse(taskRaw) as RunnerTaskPayload) : undefined;
     if (task) this.seenPayloads.push(task);
@@ -471,7 +475,7 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       { target: { kind: "issue_comment", commentId: 101 }, reactionId: 1 },
     ]);
 
-    const runTaskCall = sprite.commands.find((c) => c.kind === "execFile");
+    const runTaskCall = sprite.commands.find((c) => c.kind === "execFile" && c.cmd.includes("run-task"));
     expect(runTaskCall?.env?.MAGPIE_GATEWAY_KEY).toBe("sk-magpie-key-secret");
     expect(runTaskCall?.env?.GITHUB_TOKEN).toBe("ghs_scoped_2");
     const materializeCall = sprite.commands.find((c) => c.kind === "exec" && c.cmd.includes("materialize"));

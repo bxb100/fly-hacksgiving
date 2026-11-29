@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -587,42 +588,67 @@ export function extractFly6pnHost(urlString: string): string | null {
 export async function waitForFly6pnReady(
   sprite: SpriteInstance,
   targetUrl: string,
-  options?: { readonly timeoutSeconds?: number; readonly signal?: AbortSignal },
+  options?: {
+    readonly timeoutSeconds?: number;
+    readonly retryDelayMs?: number;
+    readonly signal?: AbortSignal;
+  },
 ): Promise<void> {
   const host = extractFly6pnHost(targetUrl);
   if (!host) {
     return;
   }
 
-  const waitSecs = Math.max(1, Math.floor(options?.timeoutSeconds ?? 30));
-  const res = await sprite.exec(
-    [
-      "set -euo pipefail",
-      "deadline=$(( $(date +%s) + FLY6PN_WAIT_SECONDS ))",
-      "while :; do",
-      '  hs="$(sudo wg show fly0 latest-handshakes 2>/dev/null | awk \'{print $2}\' | head -1 || true)"',
-      '  if [ -n "${hs:-}" ] && [ "$hs" != "0" ] && getent ahosts "$FLY6PN_TARGET_HOST" >/dev/null 2>&1; then',
-      "    exit 0",
-      "  fi",
-      '  if [ "$(date +%s)" -ge "$deadline" ]; then',
-      '    echo "Fly6PN not ready for $FLY6PN_TARGET_HOST after ${FLY6PN_WAIT_SECONDS}s (latest_handshake=${hs:-0})" >&2',
-      "    exit 1",
-      "  fi",
-      "  sleep 0.5",
-      "done",
-    ].join("\n"),
-    {
+  const waitSecs = Math.max(1, Math.floor(options?.timeoutSeconds ?? 120));
+  const retryDelayMs = Math.max(0, Math.floor(options?.retryDelayMs ?? 2_000));
+  const script = [
+    "set -euo pipefail",
+    'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"',
+    // A checkpoint restore/cold boot can start the services slightly later than this
+    // check. Nudge them explicitly; this is a no-op when they are already running.
+    'for service in fly6pn fly6pn-dns; do sprite-env services start "$service" >/dev/null 2>&1 || true; done',
+    "deadline=$(( $(date +%s) + FLY6PN_WAIT_SECONDS ))",
+    "ready=0",
+    "while :; do",
+    '  hs="$(sudo wg show fly0 latest-handshakes 2>/dev/null | awk \'{print $2}\' | head -1 || true)"',
+    '  if [ -n "${hs:-}" ] && [ "$hs" != "0" ] && getent ahosts "$FLY6PN_TARGET_HOST" >/dev/null 2>&1; then',
+    "    ready=1",
+    "    break",
+    "  fi",
+    '  if [ "$(date +%s)" -ge "$deadline" ]; then',
+    '    echo "Fly6PN not ready for $FLY6PN_TARGET_HOST after ${FLY6PN_WAIT_SECONDS}s (latest_handshake=${hs:-0})" >&2',
+    "    break",
+    "  fi",
+    "  sleep 0.5",
+    "done",
+    '[ "$ready" = "1" ]',
+  ].join("\n");
+
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    // Use non-login `bash -c` so `/home/sprite/.bashrc` is not sourced and interactive
+    // `bind` warnings do not pollute stderr.
+    const res = await sprite.execFile("bash", ["-c", script], {
       env: {
         FLY6PN_TARGET_HOST: host,
         FLY6PN_WAIT_SECONDS: String(waitSecs),
       },
       timeoutMs: (waitSecs + 15) * 1000,
       ...(options?.signal ? { signal: options.signal } : {}),
-    },
-  );
-  if (res.exitCode !== 0) {
+    });
+    if (res.exitCode === 0) {
+      return;
+    }
+
+    const detail = (res.stderr || res.stdout).trim();
+    if (attempt < 2 && !detail.includes("Fly6PN not ready for ") && !options?.signal?.aborted) {
+      if (retryDelayMs > 0) {
+        await sleep(retryDelayMs, undefined, options?.signal ? { signal: options.signal } : undefined);
+      }
+      continue;
+    }
+
     throw new Error(
-      `Fly6PN tunnel/DNS did not become ready for ${host} (${res.exitCode}): ${res.stderr || res.stdout}`,
+      `Fly6PN tunnel/DNS did not become ready for ${host} (${res.exitCode}): ${detail || "no output"}`,
     );
   }
 }

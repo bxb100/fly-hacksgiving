@@ -331,8 +331,12 @@ describe("Sprites adapter & toolkit", () => {
     expect(extractFly6pnHost("http://foo.sprite.internal")).toBeNull();
     expect(extractFly6pnHost("not a valid url")).toBeNull();
 
-    const execCalls: Array<{ command: string; options?: SpriteExecOptions }> = [];
-    let failReadyCheck = false;
+    const execFileCalls: Array<{
+      file: string;
+      args: readonly string[];
+      options?: SpriteExecOptions;
+    }> = [];
+    let readyMode: "ok" | "transient-then-ok" | "timeout" = "ok";
 
     const fakeSprite: SpriteInstance = {
       name: "pi-test",
@@ -348,12 +352,20 @@ describe("Sprites adapter & toolkit", () => {
         return "v1";
       },
       async restoreCheckpoint() {},
-      async execFile() {
-        return { exitCode: 0, stdout: "", stderr: "" };
-      },
-      async exec(command: string, options?: SpriteExecOptions): Promise<SpriteExecOutput> {
-        execCalls.push({ command, ...(options ? { options } : {}) });
-        if (failReadyCheck) {
+      async execFile(
+        file: string,
+        args: readonly string[],
+        options?: SpriteExecOptions,
+      ): Promise<SpriteExecOutput> {
+        execFileCalls.push({ file, args, ...(options ? { options } : {}) });
+        if (readyMode === "transient-then-ok" && execFileCalls.length === 1) {
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: "",
+          };
+        }
+        if (readyMode === "timeout") {
           return {
             exitCode: 1,
             stdout: "",
@@ -362,22 +374,42 @@ describe("Sprites adapter & toolkit", () => {
         }
         return { exitCode: 0, stdout: "", stderr: "" };
       },
+      async exec(): Promise<SpriteExecOutput> {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
     };
 
     await waitForFly6pnReady(fakeSprite, "https://api.example.com");
     await waitForFly6pnReady(fakeSprite, "http://sprite.internal");
-    expect(execCalls).toHaveLength(0);
+    expect(execFileCalls).toHaveLength(0);
 
     await waitForFly6pnReady(fakeSprite, "http://magpie-gateway.flycast", { timeoutSeconds: 5 });
-    expect(execCalls).toHaveLength(1);
-    expect(execCalls[0]?.options?.env).toEqual({
+    expect(execFileCalls).toHaveLength(1);
+    expect(execFileCalls[0]?.file).toBe("bash");
+    expect(execFileCalls[0]?.args[0]).toBe("-c");
+    expect(execFileCalls[0]?.args[1]).toContain("sprite-env services start");
+    expect(execFileCalls[0]?.args[1]).toContain("export PATH=");
+    expect(execFileCalls[0]?.options?.env).toEqual({
       FLY6PN_TARGET_HOST: "magpie-gateway.flycast",
       FLY6PN_WAIT_SECONDS: "5",
     });
 
-    failReadyCheck = true;
+    execFileCalls.length = 0;
+    readyMode = "transient-then-ok";
+    await waitForFly6pnReady(fakeSprite, "http://magpie-gateway.flycast", {
+      timeoutSeconds: 5,
+      retryDelayMs: 0,
+    });
+    expect(execFileCalls).toHaveLength(2);
+
+    execFileCalls.length = 0;
+    readyMode = "timeout";
     await expect(
-      waitForFly6pnReady(fakeSprite, "http://magpie-gateway.flycast", { timeoutSeconds: 5 }),
+      waitForFly6pnReady(fakeSprite, "http://magpie-gateway.flycast", {
+        timeoutSeconds: 5,
+        retryDelayMs: 0,
+      }),
     ).rejects.toThrow(/Fly6PN tunnel\/DNS did not become ready for magpie-gateway\.flycast/);
+    expect(execFileCalls).toHaveLength(1);
   });
 });
