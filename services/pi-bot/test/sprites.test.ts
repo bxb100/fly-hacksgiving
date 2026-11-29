@@ -6,11 +6,13 @@ import { APIError, ExecError, FilesystemError, type Sprite, type SpritesClient }
 import { describe, expect, it } from "vitest";
 
 import {
+  extractFly6pnHost,
   FlySpriteBackend,
   FlySpriteInstance,
   installSpriteToolkit,
   repoLabelForSprite,
   spriteNameForRepo,
+  waitForFly6pnReady,
   type SpriteExecOptions,
   type SpriteExecOutput,
   type SpriteInstance,
@@ -301,6 +303,14 @@ describe("Sprites adapter & toolkit", () => {
     );
     expect(execCommands[0]).toContain("ln -sf \"$MISE_NODE\" /usr/local/bin/node");
     expect(execCommands[0]).toContain("curl -fsSL https://railpack.com/install.sh | sudo sh");
+    expect(written.has("/opt/pi-bot/sprites-fly6pn-install.sh")).toBe(true);
+    const fly6pnCmd = execCommands.find((cmd) => cmd.includes("sprites-fly6pn-install.sh"));
+    expect(fly6pnCmd).toBeDefined();
+    expect(fly6pnCmd).toContain('if [ -s "$HOME/.fly6pn/fly0.conf" ] && [ -s "$HOME/.fly6pn/peer.env" ]; then');
+    expect(fly6pnCmd).toContain("replace_peer=0");
+    expect(fly6pnCmd).toContain("replace_peer=1");
+    expect(fly6pnCmd).toContain('FLY6PN_REPLACE_PEER="$replace_peer"');
+    expect(fly6pnCmd).not.toContain("FLY6PN_REPLACE_PEER=1");
 
     failNpmInstall = true;
     await expect(installSpriteToolkit(fakeSprite, runnerPath)).rejects.toThrow(
@@ -308,5 +318,66 @@ describe("Sprites adapter & toolkit", () => {
     );
 
     await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("extracts Fly6PN hosts and waits for tunnel and split-DNS readiness only on 6PN URLs", async () => {
+    expect(extractFly6pnHost("http://magpie-gateway.flycast")).toBe("magpie-gateway.flycast");
+    expect(extractFly6pnHost("http://my-app.internal:8080/v1")).toBe("my-app.internal");
+    expect(extractFly6pnHost("https://db.flympg.net")).toBe("db.flympg.net");
+    expect(extractFly6pnHost("https://flympg.net")).toBe("flympg.net");
+    expect(extractFly6pnHost("https://api.example.com")).toBeNull();
+    expect(extractFly6pnHost("http://127.0.0.1:8080")).toBeNull();
+    expect(extractFly6pnHost("http://sprite.internal")).toBeNull();
+    expect(extractFly6pnHost("http://foo.sprite.internal")).toBeNull();
+    expect(extractFly6pnHost("not a valid url")).toBeNull();
+
+    const execCalls: Array<{ command: string; options?: SpriteExecOptions }> = [];
+    let failReadyCheck = false;
+
+    const fakeSprite: SpriteInstance = {
+      name: "pi-test",
+      async mkdir() {},
+      async writeFile() {},
+      async readFile() {
+        return null;
+      },
+      async listCheckpoints() {
+        return [];
+      },
+      async createCheckpoint() {
+        return "v1";
+      },
+      async restoreCheckpoint() {},
+      async execFile() {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      async exec(command: string, options?: SpriteExecOptions): Promise<SpriteExecOutput> {
+        execCalls.push({ command, ...(options ? { options } : {}) });
+        if (failReadyCheck) {
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: "Fly6PN not ready for magpie-gateway.flycast after 5s (latest_handshake=0)",
+          };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    await waitForFly6pnReady(fakeSprite, "https://api.example.com");
+    await waitForFly6pnReady(fakeSprite, "http://sprite.internal");
+    expect(execCalls).toHaveLength(0);
+
+    await waitForFly6pnReady(fakeSprite, "http://magpie-gateway.flycast", { timeoutSeconds: 5 });
+    expect(execCalls).toHaveLength(1);
+    expect(execCalls[0]?.options?.env).toEqual({
+      FLY6PN_TARGET_HOST: "magpie-gateway.flycast",
+      FLY6PN_WAIT_SECONDS: "5",
+    });
+
+    failReadyCheck = true;
+    await expect(
+      waitForFly6pnReady(fakeSprite, "http://magpie-gateway.flycast", { timeoutSeconds: 5 }),
+    ).rejects.toThrow(/Fly6PN tunnel\/DNS did not become ready for magpie-gateway\.flycast/);
   });
 });

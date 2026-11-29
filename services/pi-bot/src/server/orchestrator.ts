@@ -37,7 +37,9 @@ import {
   reactionTargetOf,
 } from "./github-app.js";
 import {
+  FLY6PN_SETUP_VERSION,
   installSpriteToolkit,
+  waitForFly6pnReady,
   type SpriteBackend,
   type SpriteExecOutput,
   type SpriteInstance,
@@ -231,7 +233,11 @@ export class JobOrchestrator {
 
   private async computeRunnerHash(): Promise<string> {
     const runnerBytes = await fs.readFile(this.deps.env.runnerBundlePath);
-    return createHash("sha256").update(runnerBytes).digest("hex").slice(0, 24);
+    return createHash("sha256")
+      .update(runnerBytes)
+      .update(`fly6pn:${FLY6PN_SETUP_VERSION}`)
+      .digest("hex")
+      .slice(0, 24);
   }
 
   private async syncMagpieLibraryToSprite(
@@ -765,6 +771,10 @@ export class JobOrchestrator {
         );
         await sprite.restoreCheckpoint(snapshot.baseCheckpointId);
       }
+
+      await waitForFly6pnReady(sprite, gatewayConfig.baseUrl, {
+        signal: controller.signal,
+      });
 
       const hostSession = await this.readHostSessionForPush(
         hostThreadDb,

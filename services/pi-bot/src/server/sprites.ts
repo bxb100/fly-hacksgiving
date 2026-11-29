@@ -17,6 +17,9 @@ import { redactSensitiveText } from "../shared/http.js";
 const DEFAULT_FS_TIMEOUT_MS = 60_000;
 const DEFAULT_CHECKPOINT_TIMEOUT_MS = 5 * 60_000;
 
+/** Bump when the Sprite Fly6PN bootstrap changes so existing base checkpoints rebuild. */
+export const FLY6PN_SETUP_VERSION = "1";
+
 const DEFAULT_RUNTIME_DEPS: Readonly<Record<string, string>> = {
   "@earendil-works/chord": "1.7.0",
   "@earendil-works/pi-ai": "1.7.0",
@@ -429,7 +432,7 @@ async function readPiRuntimeDependencies(): Promise<Record<string, string>> {
 }
 
 /**
- * Ensure Node 24+, git, curl, tar, mise, railpack, and `/opt/pi-bot` runtime
+ * Ensure Node 24+, git, curl, tar, mise, railpack, Fly6PN and `/opt/pi-bot` runtime
  * dependencies are installed inside the Sprite before materializing & snapshotting.
  */
 export async function installSpriteToolkit(
@@ -505,6 +508,121 @@ export async function installSpriteToolkit(
   if (npmInstall.exitCode !== 0) {
     throw new Error(
       `Failed to install @earendil-works/pi-durable inside Sprite (${npmInstall.exitCode}): ${npmInstall.stderr || npmInstall.stdout}`,
+    );
+  }
+
+  await installFly6pn(sprite);
+}
+
+/**
+ * Install `vendor/sprites-fly6pn` once per Sprite base checkpoint. The installer writes the
+ * WireGuard tunnel and split-DNS service definitions into the Sprite filesystem; checkpoint
+ * restores and cold boots then start those services from their on-disk definitions.
+ *
+ * Authentication is intentionally connector-based: create a Sprites Custom API connector for
+ * `https://api.fly.io`, grant it to `pi-` Sprites, and let the installer discover it. No Fly API
+ * token is written to the Sprite (only the WireGuard private key lives in `~/.fly6pn`).
+ */
+async function installFly6pn(sprite: SpriteInstance): Promise<void> {
+  const installerPath = path.resolve(process.cwd(), "vendor/sprites-fly6pn/install.sh");
+  const installer = await fs.readFile(installerPath);
+  await sprite.writeFile("/opt/pi-bot/sprites-fly6pn-install.sh", installer, 0o755);
+
+  const install = await sprite.exec(
+    [
+      "set -euo pipefail",
+      'if [ -s "$HOME/.fly6pn/fly0.conf" ] && [ -s "$HOME/.fly6pn/peer.env" ]; then',
+      "  replace_peer=0",
+      "else",
+      "  replace_peer=1",
+      "fi",
+      'FLY_AUTH=connector FLY6PN_YES=1 FLY6PN_REPLACE_PEER="$replace_peer" bash /opt/pi-bot/sprites-fly6pn-install.sh',
+    ].join("\n"),
+    { timeoutMs: 10 * 60_000 },
+  );
+  if (install.exitCode !== 0) {
+    throw new Error(
+      `sprites-fly6pn installation failed (${install.exitCode}): ${install.stderr || install.stdout}`,
+    );
+  }
+}
+
+/**
+ * Return the target hostname if `urlString` addresses a Fly 6PN private endpoint
+ * (`.flycast`, `.internal`, or `flympg.net`), excluding `sprite.internal`.
+ */
+export function extractFly6pnHost(urlString: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlString);
+  } catch {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (!host) {
+    return null;
+  }
+  if (host === "sprite.internal" || host.endsWith(".sprite.internal")) {
+    return null;
+  }
+  const isFly6pn =
+    host.endsWith(".flycast") ||
+    host.endsWith(".internal") ||
+    host === "flympg.net" ||
+    host.endsWith(".flympg.net");
+  if (!isFly6pn) {
+    return null;
+  }
+  if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(host)) {
+    return null;
+  }
+  return host;
+}
+
+/**
+ * Wait until the Sprite's Fly6PN WireGuard tunnel has an active handshake and
+ * split-DNS resolves `targetUrl` when `targetUrl` points to a Fly 6PN host.
+ */
+export async function waitForFly6pnReady(
+  sprite: SpriteInstance,
+  targetUrl: string,
+  options?: { readonly timeoutSeconds?: number; readonly signal?: AbortSignal },
+): Promise<void> {
+  const host = extractFly6pnHost(targetUrl);
+  if (!host) {
+    return;
+  }
+
+  const waitSecs = Math.max(1, Math.floor(options?.timeoutSeconds ?? 30));
+  const res = await sprite.exec(
+    [
+      "set -euo pipefail",
+      "deadline=$(( $(date +%s) + FLY6PN_WAIT_SECONDS ))",
+      "while :; do",
+      '  hs="$(sudo wg show fly0 latest-handshakes 2>/dev/null | awk \'{print $2}\' | head -1 || true)"',
+      '  if [ -n "${hs:-}" ] && [ "$hs" != "0" ] && getent ahosts "$FLY6PN_TARGET_HOST" >/dev/null 2>&1; then',
+      "    exit 0",
+      "  fi",
+      '  if [ "$(date +%s)" -ge "$deadline" ]; then',
+      '    echo "Fly6PN not ready for $FLY6PN_TARGET_HOST after ${FLY6PN_WAIT_SECONDS}s (latest_handshake=${hs:-0})" >&2',
+      "    exit 1",
+      "  fi",
+      "  sleep 0.5",
+      "done",
+    ].join("\n"),
+    {
+      env: {
+        FLY6PN_TARGET_HOST: host,
+        FLY6PN_WAIT_SECONDS: String(waitSecs),
+      },
+      timeoutMs: (waitSecs + 15) * 1000,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    },
+  );
+  if (res.exitCode !== 0) {
+    throw new Error(
+      `Fly6PN tunnel/DNS did not become ready for ${host} (${res.exitCode}): ${res.stderr || res.stdout}`,
     );
   }
 }
