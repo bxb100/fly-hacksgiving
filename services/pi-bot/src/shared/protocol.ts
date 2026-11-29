@@ -3,16 +3,16 @@ import type { ResolvedGatewayConfig } from "./magpie-config.js";
 export type AutoPublishMode = "pr" | "branch" | "none";
 
 export interface MaterializePayload {
-  readonly gatewayBaseUrl: string;
   readonly owner: string;
   readonly repo: string;
   readonly ref: string;
   readonly destDir: string;
+  readonly remoteUrl?: string;
 }
 
 export interface MaterializeResult {
   readonly sha: string;
-  readonly method: "tarball" | "trees";
+  readonly method: "git";
   readonly fileCount: number;
 }
 
@@ -34,6 +34,7 @@ export interface RunnerTaskPayload {
   readonly sessionPath: string;
   readonly repoDir: string;
   readonly gatewayBaseUrl: string;
+  readonly remoteUrl?: string;
   readonly owner: string;
   readonly repo: string;
   readonly baseSha: string;
@@ -67,7 +68,7 @@ export interface RunnerTaskResult {
   readonly success: boolean;
   readonly response: string;
   readonly error?: string;
-  readonly syncMethod?: "none" | "compare" | "tree";
+  readonly syncMethod?: "none" | "git";
   readonly published?: PublishOutcome;
   readonly reports?: readonly string[];
 }

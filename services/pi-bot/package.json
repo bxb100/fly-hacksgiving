@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build:tsc": "tsc -p tsconfig.json",
-    "build:runner": "esbuild src/runner/cli.ts --bundle --platform=node --format=esm --outfile=dist/runner.mjs --external:node:* --external:@earendil-works/*",
+    "build:runner": "esbuild src/runner/cli.ts --bundle --platform=node --format=esm --outfile=dist/runner.mjs --external:node:* --external:@earendil-works/* --banner:js=\"import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);\"",
     "build": "npm run build:tsc && npm run build:runner",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
@@ -20,6 +20,8 @@
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-durable": "1.7.0",
     "@fly/sprites": "0.2.5",
+    "@octokit/auth-app": "^8.3.1",
+    "@octokit/request": "^10.0.19",
     "yaml": "2.9.1"
   },
   "devDependencies": {

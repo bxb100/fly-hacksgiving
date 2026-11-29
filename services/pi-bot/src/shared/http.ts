@@ -100,7 +100,9 @@ export function redactSensitiveText(text: string): string {
   return text
     .replace(/sk-magpie-key-[A-Za-z0-9_-]+/g, "sk-magpie-key-[REDACTED]")
     .replace(/gh[pousr]_[A-Za-z0-9_]+/g, "gh_[REDACTED]")
+    .replace(/x-access-token:[^\s@"']+/gi, "x-access-token:[REDACTED]")
     .replace(/(Authorization:\s*Bearer\s+)[^\s"']+/gi, "$1[REDACTED]")
+    .replace(/(Authorization:\s*Basic\s+)[A-Za-z0-9+/=]+/gi, "$1[REDACTED]")
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[REDACTED]")
     .replace(
       /-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g,

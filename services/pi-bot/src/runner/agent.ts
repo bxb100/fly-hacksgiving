@@ -22,6 +22,7 @@ import { bool, obj, opt, type Schema, str, unsafe } from "@earendil-works/pi-sch
 import { MagpieRemoteClient } from "../shared/magpie-client.js";
 import type { PublishOutcome, RunnerTaskPayload, RunnerTaskResult } from "../shared/protocol.js";
 import { loadContextFiles, loadMagpieContext } from "./context-files.js";
+import { buildGitBashEnv, commitAndPushChanges, syncRepoToTarget } from "./git-workspace.js";
 import { GitHubConnectorClient } from "./github-connector.js";
 import { createMagpieProvider } from "./provider.js";
 
@@ -72,6 +73,8 @@ async function loadRailpackEnv(outDir: string): Promise<Record<string, string>> 
 function buildSanitizedShellEnv(
   railpackEnv: Record<string, string>,
   gatewayBaseUrl: string,
+  githubToken?: string,
+  remoteUrl?: string,
 ): NodeJS.ProcessEnv {
   const merged: Record<string, string | undefined> = {
     ...process.env,
@@ -83,6 +86,12 @@ function buildSanitizedShellEnv(
   delete merged.SPRITES_TOKEN;
   delete merged.GITHUB_APP_PRIVATE_KEY;
   delete merged.GITHUB_WEBHOOK_SECRET;
+  delete merged.GITHUB_TOKEN;
+  delete merged.GH_TOKEN;
+
+  if (githubToken) {
+    Object.assign(merged, buildGitBashEnv(githubToken, remoteUrl));
+  }
   return merged;
 }
 
@@ -171,12 +180,14 @@ async function submitAndWait(
 
 /**
  * Execute a single `@bot` task inside the Sprite using `@earendil-works/pi-durable`,
- * pure GitHub Sprites Connector tools, Railpack environment, and `magpie-gateway`.
+ * native git with a short-lived scoped `GITHUB_TOKEN`, the hybrid GitHub Sprites Connector,
+ * Railpack environment, and `magpie-gateway`.
  */
 export async function executeAgentTask(
   payload: RunnerTaskPayload,
   options: {
     readonly magpieGatewayKey: string;
+    readonly githubToken?: string;
     readonly railpackOutDir?: string;
     readonly fetchImpl?: typeof fetch;
   },
@@ -231,19 +242,83 @@ export async function executeAgentTask(
     }
   }
 
-  const syncMethod = await connector.syncRepo(
-    payload.owner,
-    payload.repo,
-    payload.baseSha,
-    payload.targetSha,
-    payload.repoDir,
-  );
+  const syncMethod = await syncRepoToTarget({
+    destDir: payload.repoDir,
+    owner: payload.owner,
+    repo: payload.repo,
+    baseSha: payload.baseSha,
+    targetSha: payload.targetSha,
+    targetBranch: payload.targetBranch,
+    workBranch: payload.isForkPr ? null : payload.allowedPublishBranch,
+    ...(options.githubToken ? { token: options.githubToken } : {}),
+    ...(payload.remoteUrl ? { remoteUrl: payload.remoteUrl } : {}),
+  });
 
   const railpackEnv = await loadRailpackEnv(options.railpackOutDir ?? "/opt/pi-bot");
-  const shellEnv = buildSanitizedShellEnv(railpackEnv, payload.gatewayBaseUrl);
+  const shellEnv = buildSanitizedShellEnv(
+    railpackEnv,
+    payload.gatewayBaseUrl,
+    options.githubToken,
+    payload.remoteUrl,
+  );
 
+  let currentBaselineSha = payload.targetSha;
   let latestPublished: PublishOutcome | undefined;
   const reports: string[] = [];
+
+  async function publishViaGitAndConnector(params: {
+    readonly branchName: string;
+    readonly commitMessage: string;
+    readonly createPr: boolean;
+    readonly prTitle?: string;
+    readonly prBody?: string;
+  }): Promise<PublishOutcome | null> {
+    await connector.assertBranchNotProtected(payload.owner, payload.repo, params.branchName);
+
+    const pushed = await commitAndPushChanges({
+      destDir: payload.repoDir,
+      owner: payload.owner,
+      repo: payload.repo,
+      branchName: params.branchName,
+      baseBranchForPr: payload.defaultBranch,
+      allowedPublishBranch: payload.allowedPublishBranch,
+      baselineSha: currentBaselineSha,
+      issueNumber: payload.issueNumber,
+      deliveryId: payload.deliveryId,
+      modelId: payload.gateway.modelId,
+      commitMessage: params.commitMessage,
+      ...(options.githubToken ? { token: options.githubToken } : {}),
+      ...(payload.remoteUrl ? { remoteUrl: payload.remoteUrl } : {}),
+    });
+    if (!pushed) {
+      return null;
+    }
+
+    currentBaselineSha = pushed.commitSha;
+
+    let prNumber: number | undefined;
+    let prUrl: string | undefined;
+    if (params.createPr && pushed.branchName !== payload.defaultBranch) {
+      const pr = await connector.ensurePullRequest({
+        owner: payload.owner,
+        repo: payload.repo,
+        head: pushed.branchName,
+        base: payload.defaultBranch,
+        title: params.prTitle ?? params.commitMessage.split("\n")[0] ?? "pi-bot changes",
+        body: params.prBody ?? "Automated changes proposed by pi-bot.",
+      });
+      prNumber = pr.number;
+      prUrl = pr.url;
+    }
+
+    return {
+      branchName: pushed.branchName,
+      commitSha: pushed.commitSha,
+      commitUrl: pushed.commitUrl,
+      ...(prNumber !== undefined ? { prNumber } : {}),
+      ...(prUrl ? { prUrl } : {}),
+    };
+  }
 
   const githubApiTool = defineTool({
     name: "github_connector_api",
@@ -265,7 +340,7 @@ export async function executeAgentTask(
   const publishTool = defineTool({
     name: "github_publish_changes",
     description:
-      "Commit and publish all local changes in the repository via the GitHub Sprites Connector Git Data API, optionally opening a Pull Request.",
+      "Commit and push local changes in the repository via native git using the scoped GitHub token, optionally opening a Pull Request via the GitHub Sprites Connector.",
     parameters: obj({
       branchName: opt(str({ description: "Target branch name (defaults to pi-bot/issue-<n>)" })),
       commitMessage: str({ description: "Git commit message" }),
@@ -302,26 +377,17 @@ export async function executeAgentTask(
 
       const createPr = args.createPr ?? (!payload.isPullRequest && payload.autoPublish === "pr");
 
-      const published = await connector.publishChanges({
-        owner: payload.owner,
-        repo: payload.repo,
-        parentSha: payload.targetSha,
-        destDir: payload.repoDir,
+      const published = await publishViaGitAndConnector({
         branchName,
-        baseBranchForPr: payload.defaultBranch,
-        allowedPublishBranch: payload.allowedPublishBranch,
-        issueNumber: payload.issueNumber,
-        deliveryId: payload.deliveryId,
-        modelId: payload.gateway.modelId,
         commitMessage: args.commitMessage,
+        createPr,
         ...(args.prTitle ? { prTitle: args.prTitle } : {}),
         ...(args.prBody ? { prBody: args.prBody } : {}),
-        createPr,
       });
 
       if (!published) {
         return {
-          output: [{ type: "text", text: "No uncommitted changes found to publish." }],
+          output: [{ type: "text", text: "No uncommitted changes or new commits found to publish." }],
         };
       }
 
@@ -340,7 +406,10 @@ export async function executeAgentTask(
         [
           "You are pi-bot, an autonomous coding assistant running inside an isolated Fly Sprite microVM.",
           `Repository: ${payload.owner}/${payload.repo} (branch: ${payload.targetBranch}, sha: ${payload.targetSha}).`,
-          "You do NOT hold any GitHub token directly. Use `github_connector_api` for GitHub API reads and `github_publish_changes` to commit/push/open PRs.",
+          payload.isForkPr || payload.allowedPublishBranch === null
+            ? "A short-lived read-only repository GitHub token (`GITHUB_TOKEN` / `GH_TOKEN`) is available in `bash` for `git fetch`/`pull` and `gh`; pushing is disabled on this fork PR."
+            : `A short-lived repository-scoped GitHub token (\`GITHUB_TOKEN\` / \`GH_TOKEN\`) is available in \`bash\` for \`git\` (\`fetch\`/\`pull\`/\`push\`) and \`gh\`. Only push to \`${payload.allowedPublishBranch}\` and NEVER push to \`${payload.defaultBranch}\`.`,
+          "Use `github_connector_api` for GitHub REST API reads via the Sprites GitHub Connector and `github_publish_changes` to commit, push, and open/update PRs.",
           "Inspect files with `read`, make precise edits with `edit` or `write`, and verify changes with `bash`.",
         ].join("\n"),
       ),
@@ -481,17 +550,8 @@ export async function executeAgentTask(
       payload.allowedPublishBranch !== null
     ) {
       latestPublished =
-        (await connector.publishChanges({
-          owner: payload.owner,
-          repo: payload.repo,
-          parentSha: payload.targetSha,
-          destDir: payload.repoDir,
+        (await publishViaGitAndConnector({
           branchName: payload.allowedPublishBranch,
-          baseBranchForPr: payload.defaultBranch,
-          allowedPublishBranch: payload.allowedPublishBranch,
-          issueNumber: payload.issueNumber,
-          deliveryId: payload.deliveryId,
-          modelId: payload.gateway.modelId,
           commitMessage: `pi-bot: address #${payload.issueNumber}`,
           prTitle: `pi-bot: address #${payload.issueNumber}`,
           prBody: `Automated changes for #${payload.issueNumber}.`,

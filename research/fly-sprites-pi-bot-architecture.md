@@ -29,20 +29,25 @@ Moving from ephemeral GitHub Actions runners to Fly.io + Fly Sprites changes thr
     - Before running a task (after `restoreCheckpoint`), the bot pushes `session.sqlite` into `/var/lib/pi-bot/session.sqlite` via `sprite.filesystem().writeFile(...)`.
     - After `Harness.close()` and `PRAGMA wal_checkpoint(TRUNCATE)` (so WAL pages are folded into the single file), the bot pulls `session.sqlite` back in a `finally` block.
 
-## 3. Pure GitHub Sprites Connector (Zero GitHub Token Inside Sprite)
+## 3. Hybrid GitHub Access: `@octokit/auth-app` Short-Lived Tokens + Sprites Connector
 
-To eliminate GitHub token exfiltration risks inside agent sandboxes:
+Sprites GitHub Connector (`https://api.sprites.dev/v1/gateway/github`) only proxies GitHub REST API endpoints (`api.github.com`) and does not support Git Smart HTTP (`git clone`, `git fetch`, `git pull`, `git push`). Earlier REST-only workarounds (tarball/tree materialization, `/compare/{base}...{head}` three-dot diffs, and Git Data API blob/tree publishing) suffered from diverged/behind tree drift, `git status -z` rename parsing bugs, file-mode/symlink loss, and broken handling of agent-created local commits or multi-publish runs.
 
-- **Control Plane vs. Sandbox Split**:
-    - The GitHub App private key and installation access tokens live strictly in the Fly.io bot control plane (used for webhook metadata, `.github/magpie.yaml` reads, reactions, and comments).
-    - No GitHub token or SSH key is ever injected into the Sprite environment or filesystem.
-- **Sprites Gateway Proxy**:
-    - Inside the Sprite, all GitHub requests go through `SPRITES_GITHUB_GATEWAY_URL` (default `https://api.sprites.dev/v1/gateway/github`, or scoped with a connection ID).
-    - The Sprites control plane authenticates the Sprite identity, enforces deny-by-default access policies, injects the GitHub OAuth credential at the proxy edge, and forwards to `api.github.com`.
-- **Materialization & Incremental Sync Without `git clone` Credentials**:
-    - **Initial Materialize**: Resolves `ref` via `GET /repos/{owner}/{repo}/commits/{ref}`. Attempts `GET /repos/{owner}/{repo}/tarball/{sha}` when supported; automatically falls back to gateway-native Git Trees (`GET /git/trees/{treeSha}?recursive=1`) + Git Blobs (`GET /git/blobs/{blobSha}`) with bounded concurrency so redirect-blocked environments (e.g., `codeload.github.com`) still work 100% through the connector.
-    - **Incremental Sync After Checkpoint Restore**: When `targetSha !== baseSha`, queries `GET /repos/{owner}/{repo}/compare/{baseSha}...{targetSha}` and fetches only changed files (falling back to tree overlay on large diffs), preserving Railpack-installed dependency caches (`node_modules`, `.venv`, `target`, etc.) while creating a local `sync` commit so `git diff HEAD` tracks only the agent's changes.
-    - **Zero-Secret Publishing**: Uses GitHub's Git Data API (`POST /git/blobs` -> `POST /git/trees` -> `POST /git/commits` -> `PATCH/POST /git/refs` -> optional `POST /pulls`) directly over the connector.
+To support full native `git` and `gh` workflows inside Sprites while keeping blast radius minimal:
+
+- **Control Plane App Auth (`@octokit/auth-app`)**:
+    - The GitHub App private key stays strictly in the Fly.io bot control plane (`services/pi-bot`).
+    - Before `materialize` or `run-task`, the control plane uses an uncached `@octokit/auth-app` instance (`refresh: true`) to mint a single-repository (`repositoryNames: [repo]`), minimum-privilege installation token:
+        - `materialize` (bootstrap): `contents: read`, `metadata: read` (not passed to `bootstrap-railpack`).
+        - Fork PR tasks: `contents: read`, `pull_requests: read`, `issues: read`, `metadata: read`.
+        - Writable Issue/PR tasks: `contents: write`, `pull_requests: write`, `issues: read`, `metadata: read`.
+    - In `finally`, the control plane immediately revokes the token via `DELETE /installation/token`.
+- **Native Git Inside Sprite (Zero Credential Persistence)**:
+    - **Initial Materialize**: Runs `git clone --branch <defaultBranch> --single-branch` using an ephemeral `-c http.<origin>/.extraheader=...` argument. `origin` remains a clean HTTPS URL with zero credentials in `.git/config`, `~/.gitconfig`, or the Sprite base checkpoint. Any untracked directories created during `railpack prepare` / install are recorded in `.git/info/exclude` so caches survive without polluting `git status`.
+    - **Incremental Sync After Checkpoint Restore**: Checks whether `targetSha` exists locally (`git cat-file -e`), runs `git fetch --no-tags origin` if needed, and checks out the target branch (`git checkout -B <workBranch> <targetSha>`) or detached HEAD on fork PRs (`git checkout --detach <targetSha>`), preserving gitignored Railpack caches (`node_modules`, `.venv`, `target`, etc.) and accurately handling `ahead`, `diverged`, and `behind` histories.
+    - **Agent Shell Access & Publishing**: Exposes the short-lived `GITHUB_TOKEN` / `GH_TOKEN` and an ephemeral `GIT_CONFIG_COUNT` credential helper to agent `bash` subprocesses (so agents can run `git fetch`/`pull`/`push` and `gh`), while stripping `MAGPIE_GATEWAY_KEY`, `SPRITES_TOKEN`, `GITHUB_APP_PRIVATE_KEY`, and `GITHUB_WEBHOOK_SECRET`. `github_publish_changes` commits any dirty files, pushes via `git push origin HEAD:refs/heads/<branch>` (preserving any local commits already made by the agent), and delegates protected-branch validation and PR creation/lookup to the Sprites GitHub Connector.
+- **Sprites GitHub Connector (`SPRITES_GITHUB_GATEWAY_URL`)**:
+    - Retained in hybrid mode for tokenless `github_connector_api` read-only REST calls, protected-branch checks (`assertBranchNotProtected`), and PR creation/reuse (`ensurePullRequest`).
 
 ## 4. Native Railpack Environment Bootstrap (No Docker Daemon)
 

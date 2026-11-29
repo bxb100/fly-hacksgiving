@@ -1,0 +1,305 @@
+import { execFile as execFileCb } from "node:child_process";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+
+import { redactSensitiveText } from "../shared/http.js";
+import type { MaterializeResult } from "../shared/protocol.js";
+
+const execFile = promisify(execFileCb);
+
+export function defaultGitRemoteUrl(owner: string, repo: string): string {
+  return `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
+}
+
+function isHttpRemote(remoteUrl: string): boolean {
+  return remoteUrl.startsWith("https://") || remoteUrl.startsWith("http://");
+}
+
+function buildGitAuthArgs(remoteUrl: string, token?: string): string[] {
+  if (!token || !isHttpRemote(remoteUrl)) {
+    return [];
+  }
+  const basic = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
+  const origin = new URL(remoteUrl).origin;
+  return ["-c", `http.${origin}/.extraheader=Authorization: Basic ${basic}`];
+}
+
+async function runGit(
+  cwd: string,
+  args: readonly string[],
+  options: {
+    readonly token?: string;
+    readonly remoteUrl?: string;
+    readonly timeoutMs?: number;
+  } = {},
+): Promise<string> {
+  const authArgs =
+    options.token && options.remoteUrl
+      ? buildGitAuthArgs(options.remoteUrl, options.token)
+      : [];
+  try {
+    const { stdout } = await execFile("git", [...authArgs, ...args], {
+      cwd,
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: options.timeoutMs ?? 120_000,
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+      },
+    });
+    return stdout;
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const stderr =
+      error && typeof error === "object" && "stderr" in error && typeof error.stderr === "string"
+        ? error.stderr
+        : "";
+    const detail = stderr ? `${rawMsg}\n${stderr}` : rawMsg;
+    throw new Error(redactSensitiveText(detail));
+  }
+}
+
+async function ensureBotGitIdentity(destDir: string): Promise<void> {
+  const currentName = (await runGit(destDir, ["config", "--get", "user.name"]).catch(() => "")).trim();
+  if (!currentName) {
+    await runGit(destDir, ["config", "user.name", "pi-bot[bot]"]);
+  }
+  const currentEmail = (
+    await runGit(destDir, ["config", "--get", "user.email"]).catch(() => "")
+  ).trim();
+  if (!currentEmail) {
+    await runGit(destDir, ["config", "user.email", "pi-bot[bot]@users.noreply.github.com"]);
+  }
+  await runGit(destDir, ["config", "commit.gpgsign", "false"]);
+}
+
+async function ensureCleanOriginRemote(destDir: string, remoteUrl: string): Promise<void> {
+  const currentUrl = (
+    await runGit(destDir, ["remote", "get-url", "origin"]).catch(() => "")
+  ).trim();
+  if (!currentUrl) {
+    await runGit(destDir, ["remote", "add", "origin", remoteUrl]);
+  } else if (currentUrl !== remoteUrl) {
+    await runGit(destDir, ["remote", "set-url", "origin", remoteUrl]);
+  }
+}
+
+async function hasCommitLocally(destDir: string, sha: string): Promise<boolean> {
+  try {
+    await runGit(destDir, ["cat-file", "-e", `${sha}^{commit}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Clone the repository's default branch into `destDir` using native `git clone`
+ * and an ephemeral HTTP extraheader (never persisted in `.git/config`).
+ */
+export async function cloneBaseRepo(options: {
+  readonly owner: string;
+  readonly repo: string;
+  readonly ref: string;
+  readonly destDir: string;
+  readonly token?: string;
+  readonly remoteUrl?: string;
+}): Promise<MaterializeResult> {
+  const remoteUrl = options.remoteUrl ?? defaultGitRemoteUrl(options.owner, options.repo);
+  await fs.rm(options.destDir, { recursive: true, force: true });
+  await fs.mkdir(path.dirname(options.destDir), { recursive: true });
+
+  await runGit(
+    path.dirname(options.destDir),
+    ["clone", "--branch", options.ref, "--single-branch", remoteUrl, options.destDir],
+    {
+      ...(options.token ? { token: options.token, remoteUrl } : {}),
+      timeoutMs: 10 * 60_000,
+    },
+  );
+
+  await ensureCleanOriginRemote(options.destDir, remoteUrl);
+  await ensureBotGitIdentity(options.destDir);
+
+  const sha = (await runGit(options.destDir, ["rev-parse", "HEAD"])).trim();
+  await runGit(options.destDir, ["update-ref", "refs/pi-bot/base", sha]);
+  const lsFiles = await runGit(options.destDir, ["ls-files"]);
+  const fileCount = lsFiles
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0).length;
+
+  return {
+    sha,
+    method: "git",
+    fileCount,
+  };
+}
+
+/**
+ * Synchronize an existing checkpointed git workspace to `targetSha` via native `git fetch`
+ * and `git checkout`, preserving gitignored Railpack dependency caches (`node_modules`, `.venv`, `target`).
+ */
+export async function syncRepoToTarget(options: {
+  readonly destDir: string;
+  readonly owner: string;
+  readonly repo: string;
+  readonly baseSha: string;
+  readonly targetSha: string;
+  readonly targetBranch: string;
+  readonly workBranch: string | null;
+  readonly token?: string;
+  readonly remoteUrl?: string;
+}): Promise<"none" | "git"> {
+  const remoteUrl = options.remoteUrl ?? defaultGitRemoteUrl(options.owner, options.repo);
+  await ensureCleanOriginRemote(options.destDir, remoteUrl);
+  await ensureBotGitIdentity(options.destDir);
+
+  let fetched = false;
+  if (!(await hasCommitLocally(options.destDir, options.targetSha))) {
+    const authOpts = options.token ? { token: options.token, remoteUrl } : {};
+    if (options.targetBranch) {
+      await runGit(
+        options.destDir,
+        ["fetch", "--no-tags", "origin", options.targetBranch],
+        { ...authOpts, timeoutMs: 5 * 60_000 },
+      ).catch(() => undefined);
+      fetched = true;
+    }
+    if (!(await hasCommitLocally(options.destDir, options.targetSha))) {
+      await runGit(
+        options.destDir,
+        ["fetch", "--no-tags", "origin", options.targetSha],
+        { ...authOpts, timeoutMs: 5 * 60_000 },
+      );
+      fetched = true;
+    }
+  }
+
+  const currentHead = (await runGit(options.destDir, ["rev-parse", "HEAD"])).trim();
+  const currentBranch = (
+    await runGit(options.destDir, ["symbolic-ref", "--short", "-q", "HEAD"]).catch(() => "")
+  ).trim();
+
+  if (options.workBranch !== null) {
+    if (currentHead !== options.targetSha || currentBranch !== options.workBranch) {
+      await runGit(options.destDir, ["checkout", "-B", options.workBranch, options.targetSha]);
+    }
+  } else if (currentHead !== options.targetSha || currentBranch !== "") {
+    await runGit(options.destDir, ["checkout", "--detach", options.targetSha]);
+  }
+
+  await runGit(options.destDir, ["update-ref", "refs/pi-bot/base", options.targetSha]);
+  return fetched || currentHead !== options.targetSha ? "git" : "none";
+}
+
+/**
+ * Commit any uncommitted working-tree changes (while respecting any commits already
+ * created locally by the agent) and push to `branchName` via native `git push`.
+ */
+export async function commitAndPushChanges(options: {
+  readonly destDir: string;
+  readonly owner: string;
+  readonly repo: string;
+  readonly branchName: string;
+  readonly baseBranchForPr: string;
+  readonly allowedPublishBranch?: string | null;
+  readonly baselineSha: string;
+  readonly issueNumber?: number;
+  readonly deliveryId?: string;
+  readonly modelId?: string;
+  readonly commitMessage: string;
+  readonly token?: string;
+  readonly remoteUrl?: string;
+}): Promise<{ branchName: string; commitSha: string; commitUrl: string } | null> {
+  const cleanBranch = options.branchName.replace(/^refs\/heads\//, "").trim();
+  if (options.allowedPublishBranch === null) {
+    throw new Error("Publishing is disabled for this task (e.g. fork pull request)");
+  }
+  if (!cleanBranch || cleanBranch === options.baseBranchForPr) {
+    throw new Error(
+      `Refused to publish to protected/default branch "${cleanBranch || options.baseBranchForPr}"`,
+    );
+  }
+  if (options.allowedPublishBranch !== undefined && cleanBranch !== options.allowedPublishBranch) {
+    throw new Error(
+      `Refused to publish to branch "${cleanBranch}" (allowed: "${options.allowedPublishBranch}")`,
+    );
+  }
+
+  const remoteUrl = options.remoteUrl ?? defaultGitRemoteUrl(options.owner, options.repo);
+  await ensureCleanOriginRemote(options.destDir, remoteUrl);
+  await ensureBotGitIdentity(options.destDir);
+
+  const statusRaw = await runGit(options.destDir, [
+    "status",
+    "--porcelain",
+    "-z",
+    "--untracked-files=all",
+  ]);
+
+  if (statusRaw.length > 0) {
+    const trailers: string[] = [];
+    if (options.issueNumber !== undefined) {
+      trailers.push(`Pi-Bot-Issue: ${options.owner}/${options.repo}#${options.issueNumber}`);
+    }
+    if (options.deliveryId) {
+      trailers.push(`Pi-Bot-Run: ${options.deliveryId}`);
+    }
+    if (options.modelId) {
+      trailers.push(`Pi-Bot-Model: ${options.modelId}`);
+    }
+    const baseMsg = options.commitMessage.trim();
+    const fullCommitMessage =
+      trailers.length > 0 ? `${baseMsg}\n\n${trailers.join("\n")}` : baseMsg;
+
+    await runGit(options.destDir, ["add", "-A"]);
+    await runGit(options.destDir, ["-c", "commit.gpgsign=false", "commit", "-m", fullCommitMessage]);
+  }
+
+  const headSha = (await runGit(options.destDir, ["rev-parse", "HEAD"])).trim();
+  if (statusRaw.length === 0 && headSha === options.baselineSha) {
+    return null;
+  }
+
+  await runGit(
+    options.destDir,
+    ["push", "origin", `HEAD:refs/heads/${cleanBranch}`],
+    {
+      ...(options.token ? { token: options.token, remoteUrl } : {}),
+      timeoutMs: 5 * 60_000,
+    },
+  );
+
+  await runGit(options.destDir, ["update-ref", "refs/pi-bot/base", headSha]);
+
+  return {
+    branchName: cleanBranch,
+    commitSha: headSha,
+    commitUrl: `https://github.com/${encodeURIComponent(options.owner)}/${encodeURIComponent(options.repo)}/commit/${headSha}`,
+  };
+}
+
+/**
+ * Build ephemeral shell environment variables that allow agent `bash` commands
+ * (`git fetch`/`pull`/`push`, `gh`) to authenticate using the short-lived `GITHUB_TOKEN`
+ * without persisting credentials to `.git/config` or `~/.gitconfig`.
+ */
+export function buildGitBashEnv(token?: string, remoteUrl?: string): Record<string, string> {
+  if (!token) {
+    return {};
+  }
+  const targetOrigin =
+    remoteUrl && isHttpRemote(remoteUrl) ? new URL(remoteUrl).origin : "https://github.com";
+
+  return {
+    GITHUB_TOKEN: token,
+    GH_TOKEN: token,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: `credential.${targetOrigin}.helper`,
+    GIT_CONFIG_VALUE_0:
+      '!f() { test "$1" = get && printf "username=x-access-token\\npassword=%s\\n" "$GITHUB_TOKEN"; }; f',
+  };
+}

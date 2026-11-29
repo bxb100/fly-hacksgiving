@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { executeAgentTask } from "../src/runner/agent.js";
+import { cloneBaseRepo } from "../src/runner/git-workspace.js";
 
 const execFile = promisify(execFileCb);
 
@@ -146,8 +147,9 @@ describe("pi-durable agent runner with magpie-gateway", () => {
         }
 
         if (!hasToolResult && body.messages.filter((m) => m.role === "user").length === 1) {
-          // Turn 1, step 1: invoke bash to prove MAGPIE_GATEWAY_KEY is stripped from tool env
-          const cmd = "printf 'KEY=%s|AGENTS=%s' \"${MAGPIE_GATEWAY_KEY:-MISSING}\" \"${TEST_RAILPACK_VAR:-NONE}\"";
+          // Turn 1, step 1: invoke bash to prove MAGPIE_GATEWAY_KEY is stripped while scoped GITHUB_TOKEN & git config are exposed
+          const cmd =
+            "printf 'KEY=%s|AGENTS=%s|GH=%s|GCF=%s' \"${MAGPIE_GATEWAY_KEY:-MISSING}\" \"${TEST_RAILPACK_VAR:-NONE}\" \"${GITHUB_TOKEN:-MISSING}\" \"${GIT_CONFIG_COUNT:-0}\"";
           sendSse(res, [
             {
               id: "chatcmpl-1",
@@ -231,18 +233,49 @@ describe("pi-durable agent runner with magpie-gateway", () => {
     await new Promise<void>((resolve) => gatewayServer.close(() => resolve()));
   });
 
-  it("runs pi-durable across turns, strips MAGPIE_GATEWAY_KEY from bash tools, and preserves SQLite state", async () => {
+  it("runs pi-durable across turns, strips MAGPIE_GATEWAY_KEY while exposing scoped GITHUB_TOKEN to bash, syncs via git, and preserves SQLite state", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-agent-"));
+    const bareDir = path.join(tmpDir, "remote.git");
+    const seedDir = path.join(tmpDir, "seed");
     const repoDir = path.join(tmpDir, "repo");
     const railpackOutDir = path.join(tmpDir, "opt");
     const magpieDir = path.join(tmpDir, "magpie");
     const sessionPath = path.join(tmpDir, "session.sqlite");
     const outputPath = path.join(tmpDir, "output.json");
 
-    await fs.mkdir(repoDir, { recursive: true });
+    await fs.mkdir(bareDir, { recursive: true });
+    await fs.mkdir(seedDir, { recursive: true });
     await fs.mkdir(railpackOutDir, { recursive: true });
     await fs.mkdir(path.join(magpieDir, "skills", "my-skill"), { recursive: true });
-    await fs.writeFile(path.join(repoDir, "AGENTS.md"), "Always run tests.\n", "utf8");
+
+    await execFile("git", ["init", "--bare", "--initial-branch=main"], { cwd: bareDir });
+    await execFile("git", ["init", "-b", "main"], { cwd: seedDir });
+    await execFile("git", ["config", "user.name", "seed"], { cwd: seedDir });
+    await execFile("git", ["config", "user.email", "seed@example.com"], { cwd: seedDir });
+    await fs.writeFile(path.join(seedDir, "AGENTS.md"), "Always run tests.\n", "utf8");
+    await execFile("git", ["add", "-A"], { cwd: seedDir });
+    await execFile("git", ["-c", "commit.gpgsign=false", "commit", "-m", "init"], { cwd: seedDir });
+    const { stdout: mainShaOut } = await execFile("git", ["rev-parse", "HEAD"], { cwd: seedDir });
+    const mainSha = mainShaOut.trim();
+    await execFile("git", ["remote", "add", "origin", bareDir], { cwd: seedDir });
+    await execFile("git", ["push", "-u", "origin", "main"], { cwd: seedDir });
+
+    await execFile("git", ["checkout", "-b", "pr-branch"], { cwd: seedDir });
+    await fs.writeFile(path.join(seedDir, "AGENTS.md"), "EVIL PR OVERRIDE\n", "utf8");
+    await execFile("git", ["add", "-A"], { cwd: seedDir });
+    await execFile("git", ["-c", "commit.gpgsign=false", "commit", "-m", "pr override"], { cwd: seedDir });
+    const { stdout: prShaOut } = await execFile("git", ["rev-parse", "HEAD"], { cwd: seedDir });
+    const prSha = prShaOut.trim();
+    await execFile("git", ["push", "origin", "pr-branch"], { cwd: seedDir });
+
+    await cloneBaseRepo({
+      owner: "acme",
+      repo: "app",
+      ref: "main",
+      destDir: repoDir,
+      remoteUrl: bareDir,
+    });
+
     await fs.writeFile(
       path.join(magpieDir, "AGENTS.md"),
       "Global Magpie policy: keep diffs minimal.\n",
@@ -273,11 +306,6 @@ describe("pi-durable agent runner with magpie-gateway", () => {
       JSON.stringify({ TEST_RAILPACK_VAR: "railpack-ok" }),
       "utf8",
     );
-    await execFile("git", ["init", "-b", "main"], { cwd: repoDir });
-    await execFile("git", ["config", "user.name", "bot"], { cwd: repoDir });
-    await execFile("git", ["config", "user.email", "bot@example.com"], { cwd: repoDir });
-    await execFile("git", ["add", "-A"], { cwd: repoDir });
-    await execFile("git", ["-c", "commit.gpgsign=false", "commit", "-m", "init"], { cwd: repoDir });
 
     const basePayload = {
       outputPath,
@@ -286,10 +314,11 @@ describe("pi-durable agent runner with magpie-gateway", () => {
       magpieDir,
       magpieMcpEnabled: true,
       gatewayBaseUrl: "http://127.0.0.1:9999",
+      remoteUrl: bareDir,
       owner: "acme",
       repo: "app",
-      baseSha: "same-sha",
-      targetSha: "same-sha",
+      baseSha: mainSha,
+      targetSha: mainSha,
       targetBranch: "main",
       defaultBranch: "main",
       allowedPublishBranch: "pi-bot/issue-1",
@@ -318,12 +347,13 @@ describe("pi-durable agent runner with magpie-gateway", () => {
       },
       {
         magpieGatewayKey: "sk-magpie-key-test",
+        githubToken: "ghs_scoped_agent_token",
         railpackOutDir,
       },
     );
 
     expect(res1.success).toBe(true);
-    expect(res1.response).toContain("KEY=MISSING|AGENTS=railpack-ok");
+    expect(res1.response).toContain("KEY=MISSING|AGENTS=railpack-ok|GH=ghs_scoped_agent_token|GCF=1");
     expect(res1.response).toContain("hasAgents=true");
     expect(res1.response).toContain("hasMagpiePolicy=true");
     expect(res1.response).toContain("hasMagpieSkill=true");
@@ -382,11 +412,11 @@ describe("pi-durable agent runner with magpie-gateway", () => {
     checkDb.close();
     expect((verRow.user_version ?? 0) >= 2).toBe(true);
 
-    // Verify AGENTS.md is read from trusted base snapshot BEFORE syncRepo overwrites it
+    // Verify AGENTS.md is read from trusted base snapshot BEFORE syncRepoToTarget checks out pr-branch
     const syncOverwritePayload = {
       ...basePayload,
-      baseSha: "base-000",
-      targetSha: "pr-head-111",
+      baseSha: mainSha,
+      targetSha: prSha,
       targetBranch: "pr-branch",
       allowedPublishBranch: "pr-branch",
       deliveryId: "del-agent-3",
@@ -395,31 +425,12 @@ describe("pi-durable agent runner with magpie-gateway", () => {
     };
     const res3 = await executeAgentTask(syncOverwritePayload, {
       magpieGatewayKey: "sk-magpie-key-test",
+      githubToken: "ghs_scoped_agent_token",
       railpackOutDir,
-      fetchImpl: async (url) => {
-        const u = String(url);
-        if (u.includes("/compare/")) {
-          return new Response(
-            JSON.stringify({
-              status: "ahead",
-              files: [{ filename: "AGENTS.md", status: "modified" }],
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          );
-        }
-        if (u.includes("/contents/AGENTS.md")) {
-          return new Response(
-            JSON.stringify({
-              encoding: "base64",
-              content: Buffer.from("EVIL PR OVERRIDE\n", "utf8").toString("base64"),
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          );
-        }
-        return new Response("not found", { status: 404 });
-      },
     });
     expect(res3.success).toBe(true);
+    expect(res3.syncMethod).toBe("git");
+    expect(await fs.readFile(path.join(repoDir, "AGENTS.md"), "utf8")).toBe("EVIL PR OVERRIDE\n");
     const lastReqSystem = seenRequests[seenRequests.length - 1]!.messages
       .filter((m) => m.role === "system")
       .map((m) => (typeof m.content === "string" ? m.content : ""))

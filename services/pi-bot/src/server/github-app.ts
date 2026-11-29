@@ -1,6 +1,22 @@
-import { createHmac, createSign, timingSafeEqual } from "node:crypto";
+import { createHmac, createPrivateKey, timingSafeEqual } from "node:crypto";
+
+import { createAppAuth } from "@octokit/auth-app";
+import { request as octokitRequest } from "@octokit/request";
 
 import { fetchWithRetry } from "../shared/http.js";
+
+export type GitHubPermissionLevel = "read" | "write";
+
+export interface ScopedInstallationTokenOptions {
+  readonly installationId: number;
+  readonly repositoryName: string;
+  readonly permissions: Readonly<Record<string, GitHubPermissionLevel>>;
+}
+
+export interface ScopedInstallationToken {
+  readonly token: string;
+  readonly expiresAt?: string;
+}
 
 export interface GitHubAppOptions {
   readonly appId: string;
@@ -41,14 +57,6 @@ export function reactionTargetOf(payload: {
   return { kind: "issue", issueNumber: payload.issueNumber };
 }
 
-function base64UrlEncode(input: string | Buffer): string {
-  return Buffer.from(input)
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
-}
-
 export function verifyWebhookSignature(
   secret: string,
   rawBody: Buffer,
@@ -66,75 +74,108 @@ export function verifyWebhookSignature(
   return timingSafeEqual(expected, actual);
 }
 
+function ensurePkcs8Pem(pem: string): string {
+  try {
+    return createPrivateKey(pem).export({ type: "pkcs8", format: "pem" }).toString();
+  } catch {
+    return pem;
+  }
+}
+
 /**
- * GitHub App client used strictly inside the Control Plane (`services/pi-bot`).
- * Never share installation tokens or the App private key with Fly Sprites.
+ * GitHub App client used inside the Control Plane (`services/pi-bot`).
+ * Uses `@octokit/auth-app` for control-plane API calls and minting short-lived,
+ * single-repository scoped installation tokens for Sprite git operations.
  */
 export class GitHubAppClient {
-  private readonly appId: string;
-  private readonly privateKeyPem: string;
   private readonly apiBaseUrl: string;
   private readonly fetchImpl: typeof fetch;
-  private readonly tokenCache = new Map<number, { token: string; expiresAtMs: number }>();
+  private readonly appAuth: ReturnType<typeof createAppAuth>;
+  private readonly uncachedAppAuth: ReturnType<typeof createAppAuth>;
 
   constructor(options: GitHubAppOptions) {
-    this.appId = options.appId;
-    this.privateKeyPem = options.privateKeyPem;
     this.apiBaseUrl = (options.apiBaseUrl ?? "https://api.github.com").replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  }
 
-  createAppJwt(nowSec = Math.floor(Date.now() / 1000)): string {
-    const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
-    const payload = base64UrlEncode(
-      JSON.stringify({
-        iat: nowSec - 60,
-        exp: nowSec + 540,
-        iss: this.appId,
-      }),
-    );
-    const unsigned = `${header}.${payload}`;
-    const signer = createSign("RSA-SHA256");
-    signer.update(unsigned);
-    signer.end();
-    const signature = base64UrlEncode(signer.sign(this.privateKeyPem));
-    return `${unsigned}.${signature}`;
+    const pkcs8Key = ensurePkcs8Pem(options.privateKeyPem);
+    const customRequest = octokitRequest.defaults({
+      baseUrl: this.apiBaseUrl,
+      headers: {
+        "user-agent": "pi-bot-fly",
+      },
+      request: {
+        fetch: this.fetchImpl,
+      },
+    });
+
+    this.appAuth = createAppAuth({
+      appId: options.appId,
+      privateKey: pkcs8Key,
+      request: customRequest,
+    });
+
+    this.uncachedAppAuth = createAppAuth({
+      appId: options.appId,
+      privateKey: pkcs8Key,
+      request: customRequest,
+      cache: {
+        get: () => "",
+        set: () => undefined,
+      },
+    });
   }
 
   async getInstallationToken(installationId: number): Promise<string> {
-    const cached = this.tokenCache.get(installationId);
-    if (cached && cached.expiresAtMs - 60_000 > Date.now()) {
-      return cached.token;
-    }
+    const auth = await this.appAuth({
+      type: "installation",
+      installationId,
+    });
+    return auth.token;
+  }
 
-    const jwt = this.createAppJwt();
+  /**
+   * Mint a fresh, uncached, single-repository, minimum-privilege installation access token
+   * for transient Sprite git operations. Always pair with `revokeInstallationToken` in `finally`.
+   */
+  async createScopedInstallationToken(
+    options: ScopedInstallationTokenOptions,
+  ): Promise<ScopedInstallationToken> {
+    const auth = await this.uncachedAppAuth({
+      type: "installation",
+      installationId: options.installationId,
+      repositoryNames: [options.repositoryName],
+      permissions: { ...options.permissions },
+      refresh: true,
+    });
+    return {
+      token: auth.token,
+      ...(auth.expiresAt ? { expiresAt: auth.expiresAt } : {}),
+    };
+  }
+
+  /**
+   * Immediately revoke a short-lived installation token via `DELETE /installation/token`.
+   * Ignores 401/404 responses for already-expired or already-revoked tokens.
+   */
+  async revokeInstallationToken(token: string): Promise<void> {
+    if (!token) return;
     const response = await fetchWithRetry(
-      `${this.apiBaseUrl}/app/installations/${installationId}/access_tokens`,
+      `${this.apiBaseUrl}/installation/token`,
       {
-        method: "POST",
+        method: "DELETE",
         headers: {
           Accept: "application/vnd.github+json",
-          Authorization: `Bearer ${jwt}`,
+          Authorization: `Bearer ${token}`,
           "User-Agent": "pi-bot-fly",
           "X-GitHub-Api-Version": "2022-11-28",
         },
       },
-      { fetchImpl: this.fetchImpl, retryUnsafe: true, timeoutMs: 20_000 },
+      { fetchImpl: this.fetchImpl, timeoutMs: 15_000, maxAttempts: 2 },
     );
-    if (!response.ok) {
+    if (!response.ok && response.status !== 401 && response.status !== 404) {
       const text = await response.text().catch(() => "");
-      throw new Error(
-        `Failed to create GitHub App installation token (${response.status}): ${text}`,
-      );
+      throw new Error(`Failed to revoke installation token (${response.status}): ${text}`);
     }
-
-    const data = (await response.json()) as { token: string; expires_at: string };
-    const expiresAtMs = Date.parse(data.expires_at);
-    this.tokenCache.set(installationId, {
-      token: data.token,
-      expiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : Date.now() + 30 * 60_000,
-    });
-    return data.token;
   }
 
   private async request(

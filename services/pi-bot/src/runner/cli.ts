@@ -7,7 +7,7 @@ import type {
   RunnerTaskPayload,
 } from "../shared/protocol.js";
 import { executeAgentTask } from "./agent.js";
-import { GitHubConnectorClient } from "./github-connector.js";
+import { cloneBaseRepo } from "./git-workspace.js";
 import { runRailpackBootstrap } from "./railpack.js";
 
 async function readJsonFile<T>(filePath: string): Promise<T> {
@@ -29,13 +29,15 @@ async function main(): Promise<void> {
 
   if (subcommand === "materialize") {
     const payload = await readJsonFile<MaterializePayload>(payloadPath);
-    const client = new GitHubConnectorClient({ gatewayBaseUrl: payload.gatewayBaseUrl });
-    const result = await client.materializeRepo(
-      payload.owner,
-      payload.repo,
-      payload.ref,
-      payload.destDir,
-    );
+    const githubToken = process.env.GITHUB_TOKEN ?? "";
+    const result = await cloneBaseRepo({
+      owner: payload.owner,
+      repo: payload.repo,
+      ref: payload.ref,
+      destDir: payload.destDir,
+      ...(githubToken ? { token: githubToken } : {}),
+      ...(payload.remoteUrl ? { remoteUrl: payload.remoteUrl } : {}),
+    });
     if (outputPath) {
       await writeJsonFile(outputPath, result);
     } else {
@@ -62,9 +64,11 @@ async function main(): Promise<void> {
   if (subcommand === "run-task") {
     const payload = await readJsonFile<RunnerTaskPayload>(payloadPath);
     const apiKey = process.env.MAGPIE_GATEWAY_KEY ?? "";
+    const githubToken = process.env.GITHUB_TOKEN ?? "";
     try {
       const result = await executeAgentTask(payload, {
         magpieGatewayKey: apiKey,
+        ...(githubToken ? { githubToken } : {}),
       });
       await writeJsonFile(payload.outputPath, result);
       if (!result.success) {

@@ -251,6 +251,47 @@ export async function executeRailpackPlan(
   };
 }
 
+async function listUntrackedPaths(repoDir: string): Promise<string[]> {
+  try {
+    const { stdout } = await execFile(
+      "git",
+      ["status", "--porcelain", "-z", "--untracked-files=normal"],
+      { cwd: repoDir, maxBuffer: 16 * 1024 * 1024 },
+    );
+    const paths: string[] = [];
+    for (const token of stdout.split("\0")) {
+      if (token.startsWith("?? ") && token.length > 3) {
+        paths.push(token.slice(3));
+      }
+    }
+    return paths;
+  } catch {
+    return [];
+  }
+}
+
+async function excludePathsInLocalGit(repoDir: string, newPaths: readonly string[]): Promise<void> {
+  if (newPaths.length === 0) return;
+  const excludePath = path.join(repoDir, ".git", "info", "exclude");
+  try {
+    await fs.stat(path.join(repoDir, ".git"));
+  } catch {
+    return;
+  }
+
+  await fs.mkdir(path.dirname(excludePath), { recursive: true });
+  const existing = await fs.readFile(excludePath, "utf8").catch(() => "");
+  const existingLines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
+  const toAppend = newPaths
+    .map((p) => (p.startsWith("/") ? p : `/${p}`))
+    .filter((entry) => !existingLines.has(entry));
+  if (toAppend.length === 0) return;
+
+  const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+  const block = `${prefix}# pi-bot railpack bootstrap\n${toAppend.join("\n")}\n`;
+  await fs.appendFile(excludePath, block, "utf8");
+}
+
 /**
  * Run `railpack prepare` on `repoDir`, save `railpack-plan.json`, and execute it natively.
  */
@@ -263,6 +304,8 @@ export async function runRailpackBootstrap(options: {
   const planPath = path.join(options.outDir, "railpack-plan.json");
   const infoPath = path.join(options.outDir, "railpack-info.json");
 
+  const untrackedBefore = new Set(await listUntrackedPaths(options.repoDir));
+
   await execFile(
     "railpack",
     ["prepare", options.repoDir, "--plan-out", planPath, "--info-out", infoPath],
@@ -274,9 +317,15 @@ export async function runRailpackBootstrap(options: {
 
   const rawPlan = await fs.readFile(planPath, "utf8");
   const plan = parseRailpackPlan(rawPlan);
-  return executeRailpackPlan(plan, {
+  const result = await executeRailpackPlan(plan, {
     repoDir: options.repoDir,
     outDir: options.outDir,
     ...(options.runBuild !== undefined ? { runBuild: options.runBuild } : {}),
   });
+
+  const untrackedAfter = await listUntrackedPaths(options.repoDir);
+  const newUntracked = untrackedAfter.filter((p) => !untrackedBefore.has(p));
+  await excludePathsInLocalGit(options.repoDir, newUntracked);
+
+  return result;
 }

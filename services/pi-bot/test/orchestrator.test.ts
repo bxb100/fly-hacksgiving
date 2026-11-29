@@ -8,7 +8,13 @@ import { describe, expect, it } from "vitest";
 
 import { ControlDb } from "../src/server/db.js";
 import type { BotEnv } from "../src/server/env.js";
-import { GitHubAppClient, type GitHubReaction, type GitHubReactionTarget } from "../src/server/github-app.js";
+import {
+  GitHubAppClient,
+  type GitHubReaction,
+  type GitHubReactionTarget,
+  type ScopedInstallationToken,
+  type ScopedInstallationTokenOptions,
+} from "../src/server/github-app.js";
 import { MagpieSyncManager } from "../src/server/magpie-sync.js";
 import { JobOrchestrator } from "../src/server/orchestrator.js";
 import type {
@@ -133,7 +139,7 @@ class FakeSprite implements SpriteInstance {
     if (command.includes("materialize")) {
       this.files.set(
         "/var/lib/pi-bot/materialize-out.json",
-        Buffer.from(JSON.stringify({ sha: "base-sha-1", method: "trees", fileCount: 3 }), "utf8"),
+        Buffer.from(JSON.stringify({ sha: "base-sha-1", method: "git", fileCount: 3 }), "utf8"),
       );
     }
     return { exitCode: 0, stdout: "ok", stderr: "" };
@@ -174,6 +180,8 @@ class FakeGitHubAppClient extends GitHubAppClient {
   readonly deletedReactions: Array<{ target: GitHubReactionTarget; reactionId: number }> = [];
   readonly fileContents = new Map<string, string>();
   readonly branches = new Map<string, { sha: string; protected: boolean }>();
+  readonly mintedScopedTokens: Array<{ token: string; options: ScopedInstallationTokenOptions }> = [];
+  readonly revokedTokens: string[] = [];
   manifestFetchCount = 0;
   failNextReaction = false;
   prMetadata = {
@@ -189,6 +197,18 @@ class FakeGitHubAppClient extends GitHubAppClient {
 
   override async getRepositoryDefaultBranch(): Promise<string> {
     return "main";
+  }
+
+  override async createScopedInstallationToken(
+    options: ScopedInstallationTokenOptions,
+  ): Promise<ScopedInstallationToken> {
+    const token = `ghs_scoped_${this.mintedScopedTokens.length + 1}`;
+    this.mintedScopedTokens.push({ token, options });
+    return { token };
+  }
+
+  override async revokeInstallationToken(token: string): Promise<void> {
+    this.revokedTokens.push(token);
   }
 
   override async getCommitSha(): Promise<string> {
@@ -453,8 +473,22 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
 
     const runTaskCall = sprite.commands.find((c) => c.kind === "execFile");
     expect(runTaskCall?.env?.MAGPIE_GATEWAY_KEY).toBe("sk-magpie-key-secret");
+    expect(runTaskCall?.env?.GITHUB_TOKEN).toBe("ghs_scoped_2");
+    const materializeCall = sprite.commands.find((c) => c.kind === "exec" && c.cmd.includes("materialize"));
+    expect(materializeCall?.env?.GITHUB_TOKEN).toBe("ghs_scoped_1");
+    const railpackCall = sprite.commands.find((c) => c.kind === "exec" && c.cmd.includes("bootstrap-railpack"));
+    expect(railpackCall?.env?.GITHUB_TOKEN).toBeUndefined();
     const prepCalls = sprite.commands.filter((c) => c.kind === "exec");
     expect(prepCalls.every((c) => c.env?.MAGPIE_GATEWAY_KEY === undefined)).toBe(true);
+    expect(github.mintedScopedTokens[0]?.options.permissions).toEqual({ contents: "read", metadata: "read" });
+    expect(github.mintedScopedTokens[1]?.options.permissions).toEqual({
+      contents: "write",
+      pull_requests: "write",
+      issues: "read",
+      metadata: "read",
+    });
+    expect(github.revokedTokens).toContain("ghs_scoped_1");
+    expect(github.revokedTokens).toContain("ghs_scoped_2");
 
     // Simulate that turn 1 created branch `pi-bot/issue-5` at `issue-branch-sha-2`
     github.branches.set("pi-bot/issue-5", { sha: "issue-branch-sha-2", protected: false });
@@ -528,6 +562,14 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
 
     expect(github.comments[2]?.body).toContain("Answered turn 1 using claude-sonnet-4-6 (fork=true");
     expect(sprite.seenPayloads[2]?.allowedPublishBranch).toBeNull();
+    // Fork PR must receive read-only scoped token and revoke it after task
+    expect(github.mintedScopedTokens[3]?.options.permissions).toEqual({
+      contents: "read",
+      pull_requests: "read",
+      issues: "read",
+      metadata: "read",
+    });
+    expect(github.revokedTokens).toContain(github.mintedScopedTokens[3]?.token);
 
     // Missing checkpoint triggers automatic re-bootstrap instead of failing
     sprite.checkpoints.length = 0;

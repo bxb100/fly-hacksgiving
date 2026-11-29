@@ -10,11 +10,11 @@ Deploy `services/pi-bot` on Fly.io to run a `@bot` coding agent backed by **Fly 
     - An enabled gateway key (`sk-magpie-key-...`).
 2. A Fly.io organization with Sprites enabled (`SPRITES_TOKEN`, see [Generating `SPRITES_TOKEN`](#generating-sprites_token)) and Sprites Fly6ON enabled when reaching `http://magpie-gateway.flycast` from Sprites.
 3. A GitHub App installed on target repositories.
-4. A **GitHub Sprites Connector** configured at your Fly organization level with an access policy allowing `pi-*` Sprites to call GitHub API routes.
+4. A **GitHub Sprites Connector** configured at your Fly organization level with an access policy allowing `pi-bot` Sprites (name prefix `pi-`, label `managed-by:pi-bot`) to call GitHub API routes.
 
 ### Generating `SPRITES_TOKEN`
 
-- **Web Dashboard**: Generate a Sprites access token at `https://fly.io/dashboard/<org-slug>/sprites/tokens` (or `https://sprites.dev/account`), optionally scoped with an expiry date, a `pi-*` Sprite name prefix, or a max Sprite limit.
+- **Web Dashboard**: Generate a Sprites access token at `https://fly.io/dashboard/<org-slug>/sprites/tokens` (or `https://sprites.dev/account`), optionally scoped with an expiry date, a `pi-` Sprite name prefix (without a trailing `*`), or a max Sprite limit.
 - **Deploy Secret**: Copy the generated `SPRITES_TOKEN` into `pi_bot_secrets.SPRITES_TOKEN` in `infra/envs/prod.tfvars` before running OpenTofu `apply`.
 
 ## 2. Renovate-Style Repository Configuration (`.github/magpie.yaml`)
@@ -49,7 +49,7 @@ Create a GitHub App with:
 - **Webhook URL**: `https://<pi-bot-app>.fly.dev/webhook`
 - **Webhook secret**: random 32-byte hex string (`GITHUB_WEBHOOK_SECRET`)
 - **Repository Permissions**:
-    - `Contents`: Read & write (control plane opens Onboarding and Magpie Sync PRs for `.github/magpie.yaml`; Sprites never receive App tokens)
+    - `Contents`: Read & write (control plane opens Onboarding and Magpie Sync PRs for `.github/magpie.yaml`, and mints short-lived single-repo tokens for Sprite git `clone`/`fetch`/`pull`/`push`)
     - `Issues`: Read & write (comments & reactions)
     - `Pull requests`: Read & write (Onboarding/Sync PRs, diff context, comments & reactions)
     - `Metadata`: Read-only
@@ -60,13 +60,25 @@ Create a GitHub App with:
     - `Pull request review comment`
     - `Push`
 
-## 4. Fly Sprites GitHub Connector
+## 4. Hybrid GitHub Authentication (Short-Lived Scoped Tokens + Fly Sprites GitHub Connector)
 
-1. Authorize the **GitHub** connector in your Fly Sprites dashboard.
-2. Configure a deny-by-default access policy granting Sprites matching `pi-*` access to GitHub REST endpoints (`/repos/*`, `/user`, etc.).
-3. If your connector exposes a connection ID path segment, set `SPRITES_GITHUB_CONNECTION_ID` on `pi-bot` (otherwise `SPRITES_GITHUB_GATEWAY_URL` defaults to `https://api.sprites.dev/v1/gateway/github`).
+`pi-bot` uses a hybrid model inside Fly Sprites:
 
-No GitHub App private key, installation token, or PAT is ever passed into a Sprite.
+1. **Short-Lived Repository-Scoped Installation Tokens (`@octokit/auth-app`) for Native `git` & `gh`**:
+    - Sprites GitHub Connector only proxies GitHub REST API paths and does not proxy Git Smart HTTP (`git clone` / `git fetch` / `git pull` / `git push`).
+    - On each `materialize` (clone) or `run-task` execution, the control plane mints a fresh, uncached, single-repository (`repositories: [repo]`), minimum-privilege installation token via `@octokit/auth-app`:
+        - **Bootstrap (`materialize`)**: `contents: read`, `metadata: read`.
+        - **Fork PR tasks**: `contents: read`, `pull_requests: read`, `issues: read`, `metadata: read`.
+        - **Writable Issue/PR tasks**: `contents: write`, `pull_requests: write`, `issues: read`, `metadata: read`.
+    - The token is injected only as a transient environment variable (`GITHUB_TOKEN` / `GH_TOKEN` plus ephemeral `GIT_CONFIG_*` credential helper) for that single process, never written into `.git/config` or Sprite checkpoints, and immediately revoked (`DELETE /installation/token`) in `finally` as soon as the command finishes.
+    - The GitHub App private key never leaves the control plane.
+2. **Fly Sprites GitHub Connector (`SPRITES_GITHUB_GATEWAY_URL`) for REST API & PR Operations**:
+    - Authorize the **GitHub** connector in your Fly Sprites dashboard.
+    - Configure a deny-by-default access policy granting `pi-bot` Sprites access to GitHub REST endpoints (`/repos/*`, `/user`, etc.):
+        - **Sprite name prefix**: `pi-` (not `pi-*`).
+        - **Sprite labels**: `managed-by:pi-bot` (attached automatically by `pi-bot` on Sprite creation).
+    - If your connector exposes a connection ID path segment, set `SPRITES_GITHUB_CONNECTION_ID` on `pi-bot` (otherwise `SPRITES_GITHUB_GATEWAY_URL` defaults to `https://api.sprites.dev/v1/gateway/github`).
+    - Used by `github_connector_api` (read-only REST queries), protected-branch checks, and `ensurePullRequest`.
 
 ## 5. Connecting `pi-bot` & Sprites to `magpie-gateway`
 

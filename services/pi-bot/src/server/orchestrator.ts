@@ -39,6 +39,7 @@ import {
 import {
   installSpriteToolkit,
   type SpriteBackend,
+  type SpriteExecOutput,
   type SpriteInstance,
 } from "./sprites.js";
 
@@ -324,7 +325,6 @@ export class JobOrchestrator {
     await this.installToolkit(sprite, this.deps.env.runnerBundlePath);
 
     const materializePayload: MaterializePayload = {
-      gatewayBaseUrl: this.deps.env.spritesGithubGatewayUrl,
       owner,
       repo,
       ref: defaultBranch,
@@ -336,13 +336,27 @@ export class JobOrchestrator {
       0o644,
     );
 
-    const matExec = await sprite.exec(
-      'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:$PATH"; node /opt/pi-bot/runner.mjs materialize /var/lib/pi-bot/materialize.json /var/lib/pi-bot/materialize-out.json',
-      { timeoutMs: 10 * 60_000 },
-    );
+    const scopedCloneToken = await this.deps.github.createScopedInstallationToken({
+      installationId,
+      repositoryName: repo,
+      permissions: { contents: "read", metadata: "read" },
+    });
+
+    let matExec: SpriteExecOutput;
+    try {
+      matExec = await sprite.exec(
+        'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:$PATH"; node /opt/pi-bot/runner.mjs materialize /var/lib/pi-bot/materialize.json /var/lib/pi-bot/materialize-out.json',
+        {
+          env: { GITHUB_TOKEN: scopedCloneToken.token },
+          timeoutMs: 10 * 60_000,
+        },
+      );
+    } finally {
+      await this.deps.github.revokeInstallationToken(scopedCloneToken.token).catch(() => undefined);
+    }
     if (matExec.exitCode !== 0) {
       throw new Error(
-        `Materializing ${repoFullName}@${defaultBranch} via GitHub Connector failed (${matExec.exitCode}): ${matExec.stderr || matExec.stdout}`,
+        `Materializing ${repoFullName}@${defaultBranch} via git clone failed (${matExec.exitCode}): ${matExec.stderr || matExec.stdout}`,
       );
     }
     const matOutBuf = await sprite.readFile("/var/lib/pi-bot/materialize-out.json");
@@ -377,9 +391,6 @@ export class JobOrchestrator {
     const checkpointId = await sprite.createCheckpoint(
       `base:${repoFullName}:${matResult.sha.slice(0, 7)}:${etagShort}`,
     );
-
-    // Ensure onboarding record stays aware of installation metadata.
-    void installationId;
 
     return this.deps.db.upsertRepoSprite({
       repoFullName,
@@ -813,10 +824,19 @@ export class JobOrchestrator {
         0o644,
       );
 
+      const isReadOnlyTask = isForkPr || allowedPublishBranch === null;
+      const scopedTaskToken = await this.deps.github.createScopedInstallationToken({
+        installationId: p.installationId,
+        repositoryName: p.repo,
+        permissions: isReadOnlyTask
+          ? { contents: "read", pull_requests: "read", issues: "read", metadata: "read" }
+          : { contents: "write", pull_requests: "write", issues: "read", metadata: "read" },
+      });
+
       this.setPhase(job, "running");
       let execResult;
       try {
-        // Inject MAGPIE_GATEWAY_KEY strictly as a transient env var for this single process.
+        // Inject MAGPIE_GATEWAY_KEY and short-lived scoped GITHUB_TOKEN strictly as transient env vars.
         execResult = await sprite.execFile(
           "node",
           ["/opt/pi-bot/runner.mjs", "run-task", "/var/lib/pi-bot/task.json"],
@@ -824,6 +844,7 @@ export class JobOrchestrator {
             cwd: "/workspace/repo",
             env: {
               MAGPIE_GATEWAY_KEY: gatewayToken,
+              GITHUB_TOKEN: scopedTaskToken.token,
               SPRITES_GITHUB_GATEWAY_URL: this.deps.env.spritesGithubGatewayUrl,
             },
             timeoutMs: (this.deps.env.taskTimeoutSeconds + 60) * 1000,
@@ -838,6 +859,9 @@ export class JobOrchestrator {
           p.issueNumber,
           allowedPublishBranch ?? undefined,
         );
+        await this.deps.github
+          .revokeInstallationToken(scopedTaskToken.token)
+          .catch(() => undefined);
       }
 
       if (this.stopped) {
