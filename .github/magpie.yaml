@@ -1,1 +1,7 @@
 model: group/auto
+sync:
+  interval_minutes: 3
+  library_etag: '"06d616155b0544a6bed94cf611957ee6"'
+  instructions_active: smvqrrepo
+  skills: []
+  mcp_tools_hash: 3f0c4fee394fb7cd
