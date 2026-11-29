@@ -22,13 +22,17 @@ flag "-o --org <org>" help="Fly organization slug" env="FLY_ORG" default="person
 '''
 run = 'fly tokens list --scope org -o "${usage_org}"'
 
-[tasks."stack:up"]
-description = "Provision infra then deploy Magpie and pi-bot (first-time bootstrap)"
-depends = ["//infra:apply", "//services/magpie:deploy", "//services/pi-bot:deploy"]
+[tasks."magpie:deploy"]
+description = "Deploy Magpie to Fly.io"
+depends = ["//services/magpie:deploy"]
 
 [tasks."pi-bot:test"]
 description = "Typecheck, build, and test pi-bot"
-depends = ["//services/pi-bot:typecheck", "//services/pi-bot:build", "//services/pi-bot:test"]
+depends = [
+  "//services/pi-bot:typecheck",
+  "//services/pi-bot:build",
+  "//services/pi-bot:test",
+]
 
 [tasks."pi-bot:deploy"]
 description = "Deploy pi-bot to Fly.io"
