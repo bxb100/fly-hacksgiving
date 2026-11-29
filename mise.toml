@@ -3,9 +3,6 @@ monorepo_root = true
 [monorepo]
 config_roots = ["services/*", "infra"]
 
-[env]
-_.file = ".env"
-
 [tasks."fly:token:create"]
 description = "Create a Fly org token and print it to stdout"
 usage = '''

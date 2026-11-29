@@ -5,3 +5,8 @@ crash.log
 
 *.tfplan
 tfplan
+
+.env
+.env.*
+!.env.example
+envs/*.tfvars

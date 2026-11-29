@@ -1,5 +1,4 @@
 todo
 rewrite.md
 # -----
-*.tfvars
 .env

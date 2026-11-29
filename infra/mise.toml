@@ -1,6 +1,9 @@
-# OpenTofu tasks for Magpie on Fly.io.
-# Values come from the environment's tfvars file; FLY_API_TOKEN comes from the
-# repo-root .env (loaded by the root mise.toml).
+# OpenTofu tasks for Fly.io infrastructure.
+# Values come from the environment's tfvars file; FLY_API_TOKEN comes from
+# infra/.env (loaded below).
+
+[env]
+_.file = ".env"
 
 [tasks.init]
 description = "Install OpenTofu providers"
