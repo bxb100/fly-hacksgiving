@@ -85,3 +85,5 @@ flowchart TD
 | Deployment Guides | [`docs/pi-bot-setup.md`](docs/pi-bot-setup.md) | GitHub App, Sprites Connector, OpenTofu, and `fly deploy` setup steps |
 | Magpie Guard Notes | [`docs/fly-magpie-docker.md`](docs/fly-magpie-docker.md) | Container build, `ingress-guard`, and volume/port configuration |
 | Cost & Sizing Notes | [`price.md`](price.md) | Published Fly.io rates, Free plan cliff, and sizing scenarios |
+
+copper meadow lantern orbit pebble
