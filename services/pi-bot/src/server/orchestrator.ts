@@ -330,11 +330,13 @@ export class JobOrchestrator {
     this.setPhase(job, "bootstrap");
     await this.installToolkit(sprite, this.deps.env.runnerBundlePath);
 
+    const gitIdentity = await this.deps.github.getBotGitIdentity(installationId);
     const materializePayload: MaterializePayload = {
       owner,
       repo,
       ref: defaultBranch,
       destDir: "/workspace/repo",
+      gitIdentity,
     };
     await sprite.writeFile(
       "/var/lib/pi-bot/materialize.json",
@@ -802,6 +804,7 @@ export class JobOrchestrator {
         ...(p.reviewCommentDiffHunk ? { reviewCommentDiffHunk: p.reviewCommentDiffHunk } : {}),
       });
 
+      const gitIdentity = await this.deps.github.getBotGitIdentity(p.installationId);
       const taskPayload: RunnerTaskPayload = {
         outputPath: "/var/lib/pi-bot/output.json",
         sessionPath: "/var/lib/pi-bot/session.sqlite",
@@ -826,6 +829,7 @@ export class JobOrchestrator {
         gateway: gatewayConfig,
         magpieDir: "/opt/pi-bot/magpie",
         magpieMcpEnabled: true,
+        gitIdentity,
       };
 
       await sprite.writeFile(

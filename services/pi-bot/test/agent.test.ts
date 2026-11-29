@@ -149,7 +149,7 @@ describe("pi-durable agent runner with magpie-gateway", () => {
         if (!hasToolResult && body.messages.filter((m) => m.role === "user").length === 1) {
           // Turn 1, step 1: invoke bash to prove MAGPIE_GATEWAY_KEY is stripped while scoped GITHUB_TOKEN & git config are exposed
           const cmd =
-            "printf 'KEY=%s|AGENTS=%s|GH=%s|GCF=%s' \"${MAGPIE_GATEWAY_KEY:-MISSING}\" \"${TEST_RAILPACK_VAR:-NONE}\" \"${GITHUB_TOKEN:-MISSING}\" \"${GIT_CONFIG_COUNT:-0}\"";
+            "printf 'KEY=%s|AGENTS=%s|GH=%s|GCF=%s|GAN=%s|GAE=%s' \"${MAGPIE_GATEWAY_KEY:-MISSING}\" \"${TEST_RAILPACK_VAR:-NONE}\" \"${GITHUB_TOKEN:-MISSING}\" \"${GIT_CONFIG_COUNT:-0}\" \"${GIT_AUTHOR_NAME:-MISSING}\" \"${GIT_AUTHOR_EMAIL:-MISSING}\"";
           sendSse(res, [
             {
               id: "chatcmpl-1",
@@ -328,6 +328,10 @@ describe("pi-durable agent runner with magpie-gateway", () => {
       isForkPr: false,
       timeoutSeconds: 30,
       autoPublish: "none" as const,
+      gitIdentity: {
+        name: "fly-pi-bot[bot]",
+        email: "362791501+fly-pi-bot[bot]@users.noreply.github.com",
+      },
       gateway: {
         providerId: "magpie-gateway",
         modelId: "gpt-4o",
@@ -353,7 +357,9 @@ describe("pi-durable agent runner with magpie-gateway", () => {
     );
 
     expect(res1.success).toBe(true);
-    expect(res1.response).toContain("KEY=MISSING|AGENTS=railpack-ok|GH=ghs_scoped_agent_token|GCF=1");
+    expect(res1.response).toContain(
+      "KEY=MISSING|AGENTS=railpack-ok|GH=ghs_scoped_agent_token|GCF=1|GAN=fly-pi-bot[bot]|GAE=362791501+fly-pi-bot[bot]@users.noreply.github.com",
+    );
     expect(res1.response).toContain("hasAgents=true");
     expect(res1.response).toContain("hasMagpiePolicy=true");
     expect(res1.response).toContain("hasMagpieSkill=true");

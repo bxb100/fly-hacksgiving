@@ -20,7 +20,12 @@ import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { bool, obj, opt, type Schema, str, unsafe } from "@earendil-works/pi-schema";
 
 import { MagpieRemoteClient } from "../shared/magpie-client.js";
-import type { PublishOutcome, RunnerTaskPayload, RunnerTaskResult } from "../shared/protocol.js";
+import type {
+  GitIdentity,
+  PublishOutcome,
+  RunnerTaskPayload,
+  RunnerTaskResult,
+} from "../shared/protocol.js";
 import { loadContextFiles, loadMagpieContext } from "./context-files.js";
 import { buildGitBashEnv, commitAndPushChanges, syncRepoToTarget } from "./git-workspace.js";
 import { GitHubConnectorClient } from "./github-connector.js";
@@ -75,6 +80,7 @@ function buildSanitizedShellEnv(
   gatewayBaseUrl: string,
   githubToken?: string,
   remoteUrl?: string,
+  gitIdentity?: GitIdentity,
 ): NodeJS.ProcessEnv {
   const merged: Record<string, string | undefined> = {
     ...process.env,
@@ -88,10 +94,12 @@ function buildSanitizedShellEnv(
   delete merged.GITHUB_WEBHOOK_SECRET;
   delete merged.GITHUB_TOKEN;
   delete merged.GH_TOKEN;
+  delete merged.GIT_AUTHOR_NAME;
+  delete merged.GIT_AUTHOR_EMAIL;
+  delete merged.GIT_COMMITTER_NAME;
+  delete merged.GIT_COMMITTER_EMAIL;
 
-  if (githubToken) {
-    Object.assign(merged, buildGitBashEnv(githubToken, remoteUrl));
-  }
+  Object.assign(merged, buildGitBashEnv(githubToken, remoteUrl, gitIdentity));
   return merged;
 }
 
@@ -252,6 +260,7 @@ export async function executeAgentTask(
     workBranch: payload.isForkPr ? null : payload.allowedPublishBranch,
     ...(options.githubToken ? { token: options.githubToken } : {}),
     ...(payload.remoteUrl ? { remoteUrl: payload.remoteUrl } : {}),
+    ...(payload.gitIdentity ? { gitIdentity: payload.gitIdentity } : {}),
   });
 
   const railpackEnv = await loadRailpackEnv(options.railpackOutDir ?? "/opt/pi-bot");
@@ -260,6 +269,7 @@ export async function executeAgentTask(
     payload.gatewayBaseUrl,
     options.githubToken,
     payload.remoteUrl,
+    payload.gitIdentity,
   );
 
   let currentBaselineSha = payload.targetSha;
@@ -289,6 +299,7 @@ export async function executeAgentTask(
       commitMessage: params.commitMessage,
       ...(options.githubToken ? { token: options.githubToken } : {}),
       ...(payload.remoteUrl ? { remoteUrl: payload.remoteUrl } : {}),
+      ...(payload.gitIdentity ? { gitIdentity: payload.gitIdentity } : {}),
     });
     if (!pushed) {
       return null;

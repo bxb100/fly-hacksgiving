@@ -4,9 +4,23 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import { redactSensitiveText } from "../shared/http.js";
-import type { MaterializeResult } from "../shared/protocol.js";
+import type { GitIdentity, MaterializeResult } from "../shared/protocol.js";
 
 const execFile = promisify(execFileCb);
+
+const FALLBACK_BOT_GIT_IDENTITY: GitIdentity = {
+  name: "pi-bot[bot]",
+  email: "pi-bot[bot]@users.noreply.github.com",
+};
+
+function resolveBotGitIdentity(identity?: GitIdentity): GitIdentity {
+  const name = identity?.name.trim();
+  const email = identity?.email.trim();
+  if (name && email) {
+    return { name, email };
+  }
+  return FALLBACK_BOT_GIT_IDENTITY;
+}
 
 export function defaultGitRemoteUrl(owner: string, repo: string): string {
   return `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
@@ -32,21 +46,31 @@ async function runGit(
     readonly token?: string;
     readonly remoteUrl?: string;
     readonly timeoutMs?: number;
+    readonly gitIdentity?: GitIdentity;
   } = {},
 ): Promise<string> {
   const authArgs =
     options.token && options.remoteUrl
       ? buildGitAuthArgs(options.remoteUrl, options.token)
       : [];
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    ...(options.gitIdentity
+      ? {
+          GIT_AUTHOR_NAME: options.gitIdentity.name,
+          GIT_AUTHOR_EMAIL: options.gitIdentity.email,
+          GIT_COMMITTER_NAME: options.gitIdentity.name,
+          GIT_COMMITTER_EMAIL: options.gitIdentity.email,
+        }
+      : {}),
+  };
   try {
     const { stdout } = await execFile("git", [...authArgs, ...args], {
       cwd,
       maxBuffer: 32 * 1024 * 1024,
       timeout: options.timeoutMs ?? 120_000,
-      env: {
-        ...process.env,
-        GIT_TERMINAL_PROMPT: "0",
-      },
+      env,
     });
     return stdout;
   } catch (error) {
@@ -60,18 +84,11 @@ async function runGit(
   }
 }
 
-async function ensureBotGitIdentity(destDir: string): Promise<void> {
-  const currentName = (await runGit(destDir, ["config", "--get", "user.name"]).catch(() => "")).trim();
-  if (!currentName) {
-    await runGit(destDir, ["config", "user.name", "pi-bot[bot]"]);
-  }
-  const currentEmail = (
-    await runGit(destDir, ["config", "--get", "user.email"]).catch(() => "")
-  ).trim();
-  if (!currentEmail) {
-    await runGit(destDir, ["config", "user.email", "pi-bot[bot]@users.noreply.github.com"]);
-  }
-  await runGit(destDir, ["config", "commit.gpgsign", "false"]);
+async function ensureBotGitIdentity(destDir: string, identity?: GitIdentity): Promise<void> {
+  const resolved = resolveBotGitIdentity(identity);
+  await runGit(destDir, ["config", "--local", "user.name", resolved.name]);
+  await runGit(destDir, ["config", "--local", "user.email", resolved.email]);
+  await runGit(destDir, ["config", "--local", "commit.gpgsign", "false"]);
 }
 
 async function ensureCleanOriginRemote(destDir: string, remoteUrl: string): Promise<void> {
@@ -105,6 +122,7 @@ export async function cloneBaseRepo(options: {
   readonly destDir: string;
   readonly token?: string;
   readonly remoteUrl?: string;
+  readonly gitIdentity?: GitIdentity;
 }): Promise<MaterializeResult> {
   const remoteUrl = options.remoteUrl ?? defaultGitRemoteUrl(options.owner, options.repo);
   await fs.rm(options.destDir, { recursive: true, force: true });
@@ -120,7 +138,7 @@ export async function cloneBaseRepo(options: {
   );
 
   await ensureCleanOriginRemote(options.destDir, remoteUrl);
-  await ensureBotGitIdentity(options.destDir);
+  await ensureBotGitIdentity(options.destDir, options.gitIdentity);
 
   const sha = (await runGit(options.destDir, ["rev-parse", "HEAD"])).trim();
   await runGit(options.destDir, ["update-ref", "refs/pi-bot/base", sha]);
@@ -151,10 +169,11 @@ export async function syncRepoToTarget(options: {
   readonly workBranch: string | null;
   readonly token?: string;
   readonly remoteUrl?: string;
+  readonly gitIdentity?: GitIdentity;
 }): Promise<"none" | "git"> {
   const remoteUrl = options.remoteUrl ?? defaultGitRemoteUrl(options.owner, options.repo);
   await ensureCleanOriginRemote(options.destDir, remoteUrl);
-  await ensureBotGitIdentity(options.destDir);
+  await ensureBotGitIdentity(options.destDir, options.gitIdentity);
 
   let fetched = false;
   if (!(await hasCommitLocally(options.destDir, options.targetSha))) {
@@ -212,6 +231,7 @@ export async function commitAndPushChanges(options: {
   readonly commitMessage: string;
   readonly token?: string;
   readonly remoteUrl?: string;
+  readonly gitIdentity?: GitIdentity;
 }): Promise<{ branchName: string; commitSha: string; commitUrl: string } | null> {
   const cleanBranch = options.branchName.replace(/^refs\/heads\//, "").trim();
   if (options.allowedPublishBranch === null) {
@@ -229,8 +249,9 @@ export async function commitAndPushChanges(options: {
   }
 
   const remoteUrl = options.remoteUrl ?? defaultGitRemoteUrl(options.owner, options.repo);
+  const resolvedIdentity = resolveBotGitIdentity(options.gitIdentity);
   await ensureCleanOriginRemote(options.destDir, remoteUrl);
-  await ensureBotGitIdentity(options.destDir);
+  await ensureBotGitIdentity(options.destDir, resolvedIdentity);
 
   const statusRaw = await runGit(options.destDir, [
     "status",
@@ -255,7 +276,11 @@ export async function commitAndPushChanges(options: {
       trailers.length > 0 ? `${baseMsg}\n\n${trailers.join("\n")}` : baseMsg;
 
     await runGit(options.destDir, ["add", "-A"]);
-    await runGit(options.destDir, ["-c", "commit.gpgsign=false", "commit", "-m", fullCommitMessage]);
+    await runGit(
+      options.destDir,
+      ["-c", "commit.gpgsign=false", "commit", "-m", fullCommitMessage],
+      { gitIdentity: resolvedIdentity },
+    );
   }
 
   const headSha = (await runGit(options.destDir, ["rev-parse", "HEAD"])).trim();
@@ -284,22 +309,33 @@ export async function commitAndPushChanges(options: {
 /**
  * Build ephemeral shell environment variables that allow agent `bash` commands
  * (`git fetch`/`pull`/`push`, `gh`) to authenticate using the short-lived `GITHUB_TOKEN`
- * without persisting credentials to `.git/config` or `~/.gitconfig`.
+ * without persisting credentials to `.git/config` or `~/.gitconfig`, and stamp git commits
+ * with the GitHub App bot identity.
  */
-export function buildGitBashEnv(token?: string, remoteUrl?: string): Record<string, string> {
-  if (!token) {
-    return {};
+export function buildGitBashEnv(
+  token?: string,
+  remoteUrl?: string,
+  gitIdentity?: GitIdentity,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (token) {
+    const targetOrigin =
+      remoteUrl && isHttpRemote(remoteUrl) ? new URL(remoteUrl).origin : "https://github.com";
+    env.GITHUB_TOKEN = token;
+    env.GH_TOKEN = token;
+    env.GIT_TERMINAL_PROMPT = "0";
+    env.GIT_CONFIG_COUNT = "1";
+    env.GIT_CONFIG_KEY_0 = `credential.${targetOrigin}.helper`;
+    env.GIT_CONFIG_VALUE_0 =
+      '!f() { test "$1" = get && printf "username=x-access-token\\npassword=%s\\n" "$GITHUB_TOKEN"; }; f';
   }
-  const targetOrigin =
-    remoteUrl && isHttpRemote(remoteUrl) ? new URL(remoteUrl).origin : "https://github.com";
-
-  return {
-    GITHUB_TOKEN: token,
-    GH_TOKEN: token,
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_CONFIG_COUNT: "1",
-    GIT_CONFIG_KEY_0: `credential.${targetOrigin}.helper`,
-    GIT_CONFIG_VALUE_0:
-      '!f() { test "$1" = get && printf "username=x-access-token\\npassword=%s\\n" "$GITHUB_TOKEN"; }; f',
-  };
+  const name = gitIdentity?.name.trim();
+  const email = gitIdentity?.email.trim();
+  if (name && email) {
+    env.GIT_AUTHOR_NAME = name;
+    env.GIT_AUTHOR_EMAIL = email;
+    env.GIT_COMMITTER_NAME = name;
+    env.GIT_COMMITTER_EMAIL = email;
+  }
+  return env;
 }

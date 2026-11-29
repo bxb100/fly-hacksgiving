@@ -26,7 +26,12 @@ import type {
 } from "../src/server/sprites.js";
 import { createWebhookServer } from "../src/server/webhook.js";
 import { MAGPIE_CONFIG_PATH } from "../src/shared/magpie-config.js";
-import type { RunnerTaskPayload, RunnerTaskResult } from "../src/shared/protocol.js";
+import type {
+  GitIdentity,
+  MaterializePayload,
+  RunnerTaskPayload,
+  RunnerTaskResult,
+} from "../src/shared/protocol.js";
 
 function buildRealSqliteBuffer(userVersion: number, marker: string, existingBuf?: Buffer): Buffer {
   const tmpFile = path.join(
@@ -86,6 +91,7 @@ class FakeSprite implements SpriteInstance {
   readonly files = new Map<string, Buffer>();
   readonly checkpoints: string[] = [];
   readonly restoredCheckpoints: string[] = [];
+  readonly seenMaterializePayloads: MaterializePayload[] = [];
   readonly seenPayloads: RunnerTaskPayload[] = [];
   readonly commands: Array<{ kind: "exec" | "execFile"; cmd: string; env?: Record<string, string> }> = [];
   private checkpointCounter = 0;
@@ -137,6 +143,10 @@ class FakeSprite implements SpriteInstance {
     });
 
     if (command.includes("materialize")) {
+      const matRaw = this.files.get("/var/lib/pi-bot/materialize.json")?.toString("utf8");
+      if (matRaw) {
+        this.seenMaterializePayloads.push(JSON.parse(matRaw) as MaterializePayload);
+      }
       this.files.set(
         "/var/lib/pi-bot/materialize-out.json",
         Buffer.from(JSON.stringify({ sha: "base-sha-1", method: "git", fileCount: 3 }), "utf8"),
@@ -201,6 +211,13 @@ class FakeGitHubAppClient extends GitHubAppClient {
 
   override async getRepositoryDefaultBranch(): Promise<string> {
     return "main";
+  }
+
+  override async getBotGitIdentity(): Promise<GitIdentity> {
+    return {
+      name: "fly-pi-bot[bot]",
+      email: "362791501+fly-pi-bot[bot]@users.noreply.github.com",
+    };
   }
 
   override async createScopedInstallationToken(
@@ -461,6 +478,14 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     expect(toolkitInstallCount).toBe(1);
     expect(sprite.checkpoints).toEqual(["v1"]);
     expect(sprite.restoredCheckpoints).toEqual(["v1"]);
+    expect(sprite.seenMaterializePayloads[0]?.gitIdentity).toEqual({
+      name: "fly-pi-bot[bot]",
+      email: "362791501+fly-pi-bot[bot]@users.noreply.github.com",
+    });
+    expect(sprite.seenPayloads[0]?.gitIdentity).toEqual({
+      name: "fly-pi-bot[bot]",
+      email: "362791501+fly-pi-bot[bot]@users.noreply.github.com",
+    });
     expect(sprite.files.get("/opt/pi-bot/magpie/AGENTS.md")?.toString("utf8")).toBe(
       "Synced Magpie AGENTS instructions",
     );

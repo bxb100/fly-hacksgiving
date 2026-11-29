@@ -2,12 +2,18 @@ import type { ResolvedGatewayConfig } from "./magpie-config.js";
 
 export type AutoPublishMode = "pr" | "branch" | "none";
 
+export interface GitIdentity {
+  readonly name: string;
+  readonly email: string;
+}
+
 export interface MaterializePayload {
   readonly owner: string;
   readonly repo: string;
   readonly ref: string;
   readonly destDir: string;
   readonly remoteUrl?: string;
+  readonly gitIdentity?: GitIdentity;
 }
 
 export interface MaterializeResult {
@@ -54,6 +60,7 @@ export interface RunnerTaskPayload {
   readonly gateway: ResolvedGatewayConfig;
   readonly magpieDir?: string;
   readonly magpieMcpEnabled?: boolean;
+  readonly gitIdentity?: GitIdentity;
 }
 
 export interface PublishOutcome {

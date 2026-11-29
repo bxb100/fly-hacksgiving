@@ -2,6 +2,12 @@
 
 A [Fly.io](https://fly.io/r/48zkxs6g)-hosted GitHub App coding assistant built on **Fly Sprites**, **GitHub Sprites Connector**, **Railpack**, **`@earendil-works/pi-durable`**, and **`magpie-gateway`**.
 
+<!-- will shutdown after hacksgiving, so don't worry -->
+
+- control plane: [lemon-pi-bot](https://lemon-pi-bot.fly.dev)
+- gateway: [magpie-gateway](https://magpie-gateway.fly.dev)
+- this repo sprites: `pi-bxb100-fly-hacksgiving-16b125a6`
+
 ## System Architecture
 
 ```mermaid

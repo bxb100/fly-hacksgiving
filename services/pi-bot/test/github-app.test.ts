@@ -9,6 +9,10 @@ describe("GitHubAppClient (@octokit/auth-app)", () => {
   let server: http.Server;
   let baseUrl = "";
   let tokenCounter = 0;
+  let appMetaCalls = 0;
+  let botUserCalls = 0;
+  const appMetaAuthHeaders: Array<string | undefined> = [];
+  const botUserAuthHeaders: Array<string | undefined> = [];
   const accessTokenRequests: Array<{
     authHeader?: string;
     body: { repositories?: string[]; permissions?: Record<string, string> };
@@ -21,6 +25,22 @@ describe("GitHubAppClient (@octokit/auth-app)", () => {
       const chunks: Buffer[] = [];
       for await (const c of req) chunks.push(c as Buffer);
       const rawBody = Buffer.concat(chunks).toString("utf8");
+
+      if (req.method === "GET" && url.pathname === "/app") {
+        appMetaCalls += 1;
+        appMetaAuthHeaders.push(req.headers.authorization);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: 12345, slug: "fly-pi-bot", name: "Fly Pi Bot" }));
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/users/fly-pi-bot%5Bbot%5D") {
+        botUserCalls += 1;
+        botUserAuthHeaders.push(req.headers.authorization);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: 362791501, login: "fly-pi-bot[bot]", type: "Bot" }));
+        return;
+      }
 
       if (req.method === "POST" && url.pathname === "/app/installations/42/access_tokens") {
         tokenCounter += 1;
@@ -124,5 +144,17 @@ describe("GitHubAppClient (@octokit/auth-app)", () => {
       { authHeader: "Bearer ghs_test_token_2" },
       { authHeader: "Bearer ghs_test_token_3" },
     ]);
+
+    const identity1 = await clientPkcs1.getBotGitIdentity(42);
+    const identity2 = await clientPkcs1.getBotGitIdentity(42);
+    expect(identity1).toEqual({
+      name: "fly-pi-bot[bot]",
+      email: "362791501+fly-pi-bot[bot]@users.noreply.github.com",
+    });
+    expect(identity2).toEqual(identity1);
+    expect(appMetaCalls).toBe(1);
+    expect(botUserCalls).toBe(1);
+    expect(appMetaAuthHeaders[0]).toMatch(/^Bearer eyJ/);
+    expect(botUserAuthHeaders[0]).toBe("Bearer ghs_test_token_1");
   });
 });

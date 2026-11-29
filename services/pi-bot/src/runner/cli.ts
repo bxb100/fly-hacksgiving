@@ -37,6 +37,7 @@ async function main(): Promise<void> {
       destDir: payload.destDir,
       ...(githubToken ? { token: githubToken } : {}),
       ...(payload.remoteUrl ? { remoteUrl: payload.remoteUrl } : {}),
+      ...(payload.gitIdentity ? { gitIdentity: payload.gitIdentity } : {}),
     });
     if (outputPath) {
       await writeJsonFile(outputPath, result);

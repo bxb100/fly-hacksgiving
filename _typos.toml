@@ -1,3 +1,6 @@
+# The manual about all configuration options is here:
+#   https://github.com/crate-ci/typos/blob/master/docs/reference.md
+
 [files]
 extend-exclude = [
   "vendor/",
@@ -6,3 +9,6 @@ extend-exclude = [
 
 [default.extend-words]
 pn = "pn"
+
+[default.extend-identifiers]
+GAE = "GAE"

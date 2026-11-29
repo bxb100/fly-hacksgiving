@@ -222,13 +222,138 @@ describe("Native git workspace operations", () => {
     ).rejects.toThrow(/disabled/);
 
     // Bash credential env builder
+    const botIdentity = {
+      name: "fly-pi-bot[bot]",
+      email: "362791501+fly-pi-bot[bot]@users.noreply.github.com",
+    };
     const bashEnv = buildGitBashEnv("ghs_short_123", "https://github.com/acme/app.git");
     expect(bashEnv.GITHUB_TOKEN).toBe("ghs_short_123");
     expect(bashEnv.GH_TOKEN).toBe("ghs_short_123");
     expect(bashEnv.GIT_CONFIG_COUNT).toBe("1");
     expect(bashEnv.GIT_CONFIG_KEY_0).toBe("credential.https://github.com.helper");
+    expect(bashEnv.GIT_AUTHOR_NAME).toBeUndefined();
     expect(buildGitBashEnv(undefined)).toEqual({});
+    expect(buildGitBashEnv(undefined, undefined, botIdentity)).toEqual({
+      GIT_AUTHOR_NAME: "fly-pi-bot[bot]",
+      GIT_AUTHOR_EMAIL: "362791501+fly-pi-bot[bot]@users.noreply.github.com",
+      GIT_COMMITTER_NAME: "fly-pi-bot[bot]",
+      GIT_COMMITTER_EMAIL: "362791501+fly-pi-bot[bot]@users.noreply.github.com",
+    });
+    const bashEnvWithIdentity = buildGitBashEnv(
+      "ghs_short_123",
+      "https://github.com/acme/app.git",
+      botIdentity,
+    );
+    expect(bashEnvWithIdentity.GITHUB_TOKEN).toBe("ghs_short_123");
+    expect(bashEnvWithIdentity.GIT_AUTHOR_NAME).toBe("fly-pi-bot[bot]");
+    expect(bashEnvWithIdentity.GIT_COMMITTER_EMAIL).toBe(
+      "362791501+fly-pi-bot[bot]@users.noreply.github.com",
+    );
 
     await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("overrides global Sprite ~/.gitconfig and inherited env vars with repo-local bot git identity", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-gitid-"));
+    const fakeHome = path.join(tmpDir, "home");
+    const bareDir = path.join(tmpDir, "remote.git");
+    const seedDir = path.join(tmpDir, "seed");
+    const workDir = path.join(tmpDir, "workspace");
+    const origHome = process.env.HOME;
+
+    try {
+      await fs.mkdir(fakeHome, { recursive: true });
+      await fs.mkdir(bareDir, { recursive: true });
+      await fs.mkdir(seedDir, { recursive: true });
+      await fs.writeFile(
+        path.join(fakeHome, ".gitconfig"),
+        "[user]\n\tname = Sprite\n\temail = noreply@sprites.dev\n",
+        "utf8",
+      );
+      process.env.HOME = fakeHome;
+
+      await git(bareDir, ["init", "--bare", "--initial-branch=main"]);
+      await git(seedDir, ["init", "-b", "main"]);
+      await git(seedDir, ["config", "user.name", "seed"]);
+      await git(seedDir, ["config", "user.email", "seed@example.com"]);
+      await fs.writeFile(path.join(seedDir, "README.md"), "# Seed\n", "utf8");
+      await git(seedDir, ["add", "-A"]);
+      await git(seedDir, ["-c", "commit.gpgsign=false", "commit", "-m", "initial"]);
+      const baseSha = await git(seedDir, ["rev-parse", "HEAD"]);
+      await git(seedDir, ["remote", "add", "origin", bareDir]);
+      await git(seedDir, ["push", "-u", "origin", "main"]);
+
+      const botIdentity = {
+        name: "fly-pi-bot[bot]",
+        email: "362791501+fly-pi-bot[bot]@users.noreply.github.com",
+      };
+      const expectedFormat =
+        "fly-pi-bot[bot]|362791501+fly-pi-bot[bot]@users.noreply.github.com|fly-pi-bot[bot]|362791501+fly-pi-bot[bot]@users.noreply.github.com";
+
+      await cloneBaseRepo({
+        owner: "acme",
+        repo: "app",
+        ref: "main",
+        destDir: workDir,
+        remoteUrl: bareDir,
+        gitIdentity: botIdentity,
+      });
+
+      expect(await git(workDir, ["config", "--local", "--get", "user.name"])).toBe(botIdentity.name);
+      expect(await git(workDir, ["config", "--local", "--get", "user.email"])).toBe(
+        botIdentity.email,
+      );
+
+      await syncRepoToTarget({
+        destDir: workDir,
+        owner: "acme",
+        repo: "app",
+        baseSha,
+        targetSha: baseSha,
+        targetBranch: "main",
+        workBranch: "pi-bot/issue-9",
+        remoteUrl: bareDir,
+        gitIdentity: botIdentity,
+      });
+
+      await fs.writeFile(path.join(workDir, "README.md"), "# Updated via publish\n", "utf8");
+      const pub = await commitAndPushChanges({
+        destDir: workDir,
+        owner: "acme",
+        repo: "app",
+        branchName: "pi-bot/issue-9",
+        baseBranchForPr: "main",
+        allowedPublishBranch: "pi-bot/issue-9",
+        baselineSha: baseSha,
+        issueNumber: 9,
+        commitMessage: "docs: update README",
+        remoteUrl: bareDir,
+        gitIdentity: botIdentity,
+      });
+      expect(pub).not.toBeNull();
+      expect(await git(bareDir, ["log", "-1", "--format=%an|%ae|%cn|%ce", pub!.commitSha])).toBe(
+        expectedFormat,
+      );
+
+      // Direct `git commit` via agent bash env must also ignore global ~/.gitconfig ("Sprite")
+      await fs.writeFile(path.join(workDir, "bash-commit.txt"), "via bash\n", "utf8");
+      const bashEnv = buildGitBashEnv("ghs_short_123", "https://github.com/acme/app.git", botIdentity);
+      await execFile("git", ["add", "bash-commit.txt"], { cwd: workDir, env: { ...process.env, ...bashEnv } });
+      await execFile("git", ["-c", "commit.gpgsign=false", "commit", "-m", "bash direct commit"], {
+        cwd: workDir,
+        env: { ...process.env, ...bashEnv },
+      });
+      const bashSha = await git(workDir, ["rev-parse", "HEAD"]);
+      expect(await git(workDir, ["log", "-1", "--format=%an|%ae|%cn|%ce", bashSha])).toBe(
+        expectedFormat,
+      );
+    } finally {
+      if (origHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = origHome;
+      }
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

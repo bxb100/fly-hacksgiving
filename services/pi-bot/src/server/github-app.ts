@@ -4,6 +4,7 @@ import { createAppAuth } from "@octokit/auth-app";
 import { request as octokitRequest } from "@octokit/request";
 
 import { fetchWithRetry } from "../shared/http.js";
+import type { GitIdentity } from "../shared/protocol.js";
 
 export type GitHubPermissionLevel = "read" | "write";
 
@@ -92,6 +93,8 @@ export class GitHubAppClient {
   private readonly fetchImpl: typeof fetch;
   private readonly appAuth: ReturnType<typeof createAppAuth>;
   private readonly uncachedAppAuth: ReturnType<typeof createAppAuth>;
+  private botGitIdentity: GitIdentity | undefined;
+  private botGitIdentityInflight: Promise<GitIdentity> | undefined;
 
   constructor(options: GitHubAppOptions) {
     this.apiBaseUrl = (options.apiBaseUrl ?? "https://api.github.com").replace(/\/+$/, "");
@@ -131,6 +134,74 @@ export class GitHubAppClient {
       installationId,
     });
     return auth.token;
+  }
+
+  /**
+   * Resolve and cache the GitHub App bot's git author/committer identity
+   * (`<slug>[bot]` and `<id>+<slug>[bot]@users.noreply.github.com`).
+   */
+  async getBotGitIdentity(installationId: number): Promise<GitIdentity> {
+    if (this.botGitIdentity) {
+      return this.botGitIdentity;
+    }
+    if (this.botGitIdentityInflight) {
+      return await this.botGitIdentityInflight;
+    }
+
+    const loader = (async (): Promise<GitIdentity> => {
+      const { token: jwt } = await this.appAuth({ type: "app" });
+      const appResp = await fetchWithRetry(
+        `${this.apiBaseUrl}/app`,
+        {
+          headers: {
+            Accept: "application/vnd.github+json",
+            Authorization: `Bearer ${jwt}`,
+            "User-Agent": "pi-bot-fly",
+            "X-GitHub-Api-Version": "2022-11-28",
+          },
+        },
+        { fetchImpl: this.fetchImpl, timeoutMs: 30_000 },
+      );
+      if (!appResp.ok) {
+        const text = await appResp.text().catch(() => "");
+        throw new Error(`Failed to fetch GitHub App metadata (${appResp.status}): ${text}`);
+      }
+      const appData = (await appResp.json()) as { slug?: string };
+      const slug = typeof appData.slug === "string" ? appData.slug.trim() : "";
+      if (!slug) {
+        throw new Error("GitHub App metadata response is missing a valid slug");
+      }
+
+      const botLogin = `${slug}[bot]`;
+      const userResp = await this.request(
+        installationId,
+        `/users/${encodeURIComponent(botLogin)}`,
+      );
+      if (!userResp.ok) {
+        const text = await userResp.text().catch(() => "");
+        throw new Error(`Failed to fetch bot user ${botLogin} (${userResp.status}): ${text}`);
+      }
+      const userData = (await userResp.json()) as { id?: number; login?: string };
+      if (typeof userData.id !== "number" || !Number.isFinite(userData.id) || userData.id <= 0) {
+        throw new Error(`GitHub user response for ${botLogin} is missing a valid numeric id`);
+      }
+
+      const login =
+        typeof userData.login === "string" && userData.login.trim().length > 0
+          ? userData.login.trim()
+          : botLogin;
+      const identity: GitIdentity = {
+        name: login,
+        email: `${userData.id}+${login}@users.noreply.github.com`,
+      };
+      this.botGitIdentity = identity;
+      return identity;
+    })().finally(() => {
+      this.botGitIdentityInflight = undefined;
+    });
+
+    this.botGitIdentityInflight = loader;
+    return await loader;
   }
 
   /**
