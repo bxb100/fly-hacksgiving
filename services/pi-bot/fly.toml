@@ -1,4 +1,4 @@
-app = "pi-bot"
+# App name is passed via -a by mise tasks (defaults to tofu output pi_bot_app_name)
 primary_region = "nrt"
 kill_signal = "SIGTERM"
 kill_timeout = "30s"

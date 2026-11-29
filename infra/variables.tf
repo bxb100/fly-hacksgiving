@@ -34,7 +34,7 @@ variable "magpie_volume_size_gb" {
 }
 
 variable "pi_bot_app_name" {
-  description = "Fly app name for pi-bot (must match `app` in services/pi-bot/fly.toml)"
+  description = "Globally unique Fly app name for pi-bot (read automatically by pi-bot mise tasks via tofu output)"
   type        = string
   default     = "pi-bot"
 }

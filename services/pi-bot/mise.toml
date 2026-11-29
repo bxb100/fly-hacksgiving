@@ -1,3 +1,11 @@
+[vars]
+resolve_app = 'set -eu; app="$(printenv usage_app | grep . || tofu -chdir=../../infra output -raw pi_bot_app_name)"'
+
+[task_templates.fly]
+usage = '''
+flag "-a --app <app>" help="Fly app name (defaults to tofu output pi_bot_app_name)" env="PI_BOT_APP_NAME"
+'''
+
 [tasks.install]
 description = "Install npm dependencies for pi-bot"
 run = "npm install"
@@ -15,13 +23,16 @@ description = "Run pi-bot test suite"
 run = "npm test"
 
 [tasks.deploy]
-description = "Deploy pi-bot as a single-volume Fly Machine"
-run = "fly deploy --ha=false"
+extends = "fly"
+description = "Deploy pi-bot as a single-volume Machine"
+run = '{{ vars.resolve_app }}; fly deploy --ha=false -a "$app"'
 
 [tasks.status]
+extends = "fly"
 description = "Show Fly Machine status and IPs for pi-bot"
-run = "fly status && fly ips list"
+run = '{{ vars.resolve_app }}; fly status -a "$app" && fly ips list -a "$app"'
 
 [tasks.logs]
+extends = "fly"
 description = "Stream Fly Machine logs for pi-bot"
-run = "fly logs"
+run = '{{ vars.resolve_app }}; fly logs -a "$app"'

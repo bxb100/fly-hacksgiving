@@ -3,6 +3,9 @@
 #   openssl rand -hex 32
 MAGPIE_WEB_KEY = "replace-with-a-random-string-of-at-least-16-chars"
 
+# Globally unique Fly.io app name for services/pi-bot (read automatically by pi-bot mise tasks via tofu output):
+pi_bot_app_name = "replace-with-unique-pi-bot-app-name"
+
 # Secrets for services/pi-bot on Fly.io:
 # pi_bot_secrets = {
 #   GITHUB_APP_ID          = "123456"
