@@ -1,0 +1,41 @@
+app = "pi-bot"
+primary_region = "nrt"
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[build]
+
+[env]
+PORT = "8080"
+DATA_DIR = "/data"
+MAGPIE_GATEWAY_URL = "http://magpie-gateway.flycast"
+SPRITES_GITHUB_GATEWAY_URL = "https://api.sprites.dev/v1/gateway/github"
+BOT_TRIGGER = "@pi-bot"
+BOT_AUTO_PUBLISH = "pr"
+
+[mounts]
+source = "pi_bot_data"
+destination = "/data"
+initial_size = "1gb"
+
+[http_service]
+internal_port = 8080
+force_https = true
+auto_stop_machines = "stop"
+auto_start_machines = true
+min_machines_running = 0
+
+[[http_service.checks]]
+grace_period = "10s"
+interval = "30s"
+method = "GET"
+timeout = "5s"
+path = "/healthz"
+
+# Control plane only: the agent runs inside Sprites, not here. 512MB covers the
+# Node runtime, SQLite and per-job session buffers; go to 256MB only from
+# measured RSS (see price.md), not from the default.
+[[vm]]
+cpu_kind = "shared"
+cpus = 1
+memory = "512mb"

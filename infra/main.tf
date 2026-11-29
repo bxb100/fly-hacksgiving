@@ -41,3 +41,38 @@ resource "fly_secret" "magpie_web_key" {
   value_wo         = var.MAGPIE_WEB_KEY
   value_wo_version = sha256(var.MAGPIE_WEB_KEY)
 }
+
+resource "fly_app" "pi_bot" {
+  name = var.pi_bot_app_name
+}
+
+resource "fly_volume" "pi_bot_data" {
+  app     = fly_app.pi_bot.name
+  name    = "pi_bot_data"
+  region  = var.pi_bot_region
+  size_gb = var.pi_bot_volume_size_gb
+
+  # Placement hint for the guest in services/pi-bot/fly.toml, which is 512MB.
+  # The hint stays at 1GB so the volume lands on a host that can also host the
+  # old 1GB shape if the Machine is scaled back up; it does not affect billing.
+  compute {
+    cpu_kind  = "shared"
+    cpus      = 1
+    memory_mb = 1024
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "fly_secret" "pi_bot" {
+  for_each = nonsensitive(toset([
+    for k, v in var.pi_bot_secrets : k if length(trimspace(v)) > 0
+  ]))
+
+  app              = fly_app.pi_bot.name
+  name             = each.key
+  value_wo         = var.pi_bot_secrets[each.key]
+  value_wo_version = sha256(var.pi_bot_secrets[each.key])
+}

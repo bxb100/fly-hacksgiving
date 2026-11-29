@@ -1,0 +1,67 @@
+import type { Model } from "@earendil-works/pi-ai";
+import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
+import { createProvider, type Provider } from "@earendil-works/pi-ai/models";
+
+import type { MagpieApiKind, ResolvedGatewayConfig } from "../shared/magpie-config.js";
+
+const API_FACTORIES = {
+  "anthropic-messages": anthropicMessagesApi,
+  "openai-completions": openAICompletionsApi,
+  "openai-responses": openAIResponsesApi,
+} as const;
+
+/**
+ * Create a `pi-ai` provider wired to `magpie-gateway`.
+ * The gateway key is resolved in-memory and never written to Sprite disk files.
+ */
+export function createMagpieProvider(
+  config: ResolvedGatewayConfig,
+  apiKey: string,
+): Provider<MagpieApiKind> {
+  if (!apiKey || apiKey.trim().length === 0) {
+    throw new Error("MAGPIE_GATEWAY_KEY is required to call magpie-gateway");
+  }
+
+  const trimmedKey = apiKey.trim();
+  const model: Model<MagpieApiKind> = {
+    id: config.modelId,
+    name: config.modelId,
+    api: config.api,
+    provider: config.providerId,
+    baseUrl: config.baseUrl,
+    reasoning: config.reasoning,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: config.contextWindow,
+    maxTokens: config.maxTokens,
+  };
+
+  return createProvider<MagpieApiKind>({
+    id: config.providerId,
+    name: "Magpie Gateway",
+    baseUrl: config.baseUrl,
+    auth: {
+      apiKey: {
+        name: "Magpie Gateway Key",
+        resolve: async ({ credential }) => {
+          const effectiveKey = credential?.key ?? trimmedKey;
+          return {
+            auth: {
+              apiKey: effectiveKey,
+              ...(config.api === "anthropic-messages"
+                ? {}
+                : { headers: { Authorization: `Bearer ${effectiveKey}` } }),
+            },
+            source: "MAGPIE_GATEWAY_KEY",
+          };
+        },
+      },
+    },
+    models: [model],
+    api: {
+      [config.api]: API_FACTORIES[config.api](),
+    },
+  });
+}

@@ -1,0 +1,95 @@
+export interface AuthorAuthorizationPolicy {
+  readonly allowedAssociations: readonly string[];
+  readonly allowedUsers: readonly string[];
+  readonly allowBots: boolean;
+}
+
+export const DEFAULT_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"] as const;
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Strip fenced code blocks and markdown blockquotes so passive mentions inside
+ * examples or quoted replies do not accidentally trigger the bot.
+ */
+function stripNonTriggerMarkdown(body: string): string {
+  const withoutFences = body.replace(/```[\s\S]*?```/g, "");
+  return withoutFences
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith(">"))
+    .join("\n");
+}
+
+/**
+ * Extract an actionable prompt from a GitHub issue, PR description, or comment.
+ * Supports `@bot ...` and `/bot ...` (when trigger starts with `@` or `/`).
+ * Returns `null` if no trigger is present.
+ */
+export function extractMentionPrompt(
+  body: string | null | undefined,
+  trigger = "@pi-bot",
+): string | null {
+  if (!body) return null;
+  const trimmedTrigger = trigger.trim();
+  if (!trimmedTrigger) return null;
+
+  const bareName = trimmedTrigger.replace(/^[@/]/, "");
+  if (!bareName) return null;
+
+  const cleaned = stripNonTriggerMarkdown(body);
+  const pattern = new RegExp(
+    `(?:^|[\\s(])([@/]${escapeRegex(bareName)})(?=$|[\\s:,;.!?\\)\\]])([\\s\\S]*)`,
+    "i",
+  );
+  const match = pattern.exec(cleaned);
+  if (!match) return null;
+
+  const remainder = (match[2] ?? "").replace(/^[\s:,]+/, "").trim();
+  if (remainder.length > 0) {
+    return remainder;
+  }
+
+  // When someone posts only `@pi-bot`, fall back to the cleaned message body
+  // excluding the trigger token so the agent still receives a non-empty cue.
+  const withoutTrigger = cleaned
+    .replace(new RegExp(`[@/]${escapeRegex(bareName)}`, "gi"), "")
+    .trim();
+  return withoutTrigger.length > 0
+    ? withoutTrigger
+    : "Please inspect this issue/pull request and assist based on the thread context.";
+}
+
+/**
+ * Check whether the GitHub actor who triggered the event is authorized to run
+ * the bot, matching `cv/pi-action` defaults (`OWNER`, `MEMBER`, `COLLABORATOR`).
+ */
+export function isAuthorizedAuthor(
+  authorLogin: string,
+  authorType: string | undefined,
+  authorAssociation: string | undefined,
+  policy: AuthorAuthorizationPolicy,
+): boolean {
+  const normalizedLogin = authorLogin.trim().replace(/^@/, "").toLowerCase();
+  const isBot =
+    (authorType ?? "").toLowerCase() === "bot" ||
+    normalizedLogin.endsWith("[bot]");
+
+  if (isBot && !policy.allowBots) {
+    return false;
+  }
+
+  if (
+    policy.allowedUsers.some(
+      (allowed) => allowed.trim().replace(/^@/, "").toLowerCase() === normalizedLogin,
+    )
+  ) {
+    return true;
+  }
+
+  const normalizedAssoc = (authorAssociation ?? "").trim().toUpperCase();
+  return policy.allowedAssociations.some(
+    (assoc) => assoc.trim().toUpperCase() === normalizedAssoc,
+  );
+}

@@ -1,0 +1,27 @@
+[tasks.install]
+description = "Install npm dependencies for pi-bot"
+run = "npm install"
+
+[tasks.typecheck]
+description = "Typecheck pi-bot TypeScript sources"
+run = "npm run typecheck"
+
+[tasks.build]
+description = "Build pi-bot server and bundled Sprite runner"
+run = "npm run build"
+
+[tasks.test]
+description = "Run pi-bot test suite"
+run = "npm test"
+
+[tasks.deploy]
+description = "Deploy pi-bot as a single-volume Fly Machine"
+run = "fly deploy --ha=false"
+
+[tasks.status]
+description = "Show Fly Machine status and IPs for pi-bot"
+run = "fly status && fly ips list"
+
+[tasks.logs]
+description = "Stream Fly Machine logs for pi-bot"
+run = "fly logs"

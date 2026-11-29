@@ -1,0 +1,31 @@
+{
+  "name": "pi-bot",
+  "version": "0.1.0",
+  "description": "Fly.io GitHub App bot running pi-durable agents inside Fly Sprites with Railpack and magpie-gateway",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build:tsc": "tsc -p tsconfig.json",
+    "build:runner": "esbuild src/runner/cli.ts --bundle --platform=node --format=esm --outfile=dist/runner.mjs --external:node:* --external:@earendil-works/*",
+    "build": "npm run build:tsc && npm run build:runner",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "start": "node dist/server/index.js"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-durable": "1.7.0",
+    "@fly/sprites": "0.2.5",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.2.4"
+  }
+}

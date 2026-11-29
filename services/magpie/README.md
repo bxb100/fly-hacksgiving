@@ -4,8 +4,8 @@ Deploy [Magpie](https://usemagpie.ai) (`ghcr.io/yetone/magpie:latest`) as a sing
 
 ## Architecture
 
-- **Single container (`Dockerfile` + `entrypoint.sh`)**: Extends `ghcr.io/yetone/magpie:latest` to fix `/config` ownership (`65532:65532` for `nonroot`) on first Fly Volume mount, then drops privileges via `exec setpriv` so PID 1 receives `SIGTERM` directly for graceful draining (`MAGPIE_DRAIN=20s`).
-- **Single exposed port (`3430`)**: `magpie web --addr [::]:3430 --no-open` serves both the Web UI (protected by `MAGPIE_WEB_KEY`, returning `401` without it, persisting a 400-day cookie) and all gateway routes (`/v1/...`, `/mcp/...`, artifacts, protected by Magpie gateway keys) on port `3430`, so `[http_service]` only needs `internal_port = 3430`.
+- **Single container (`Dockerfile` + `entrypoint.sh` + `ingress-guard`)**: Extends `ghcr.io/yetone/magpie:latest` with a minimal Go reverse-proxy guard (`cmd/ingress-guard/`) and volume ownership setup (`65532:65532` for `nonroot`). `ingress-guard` listens on `[::]:3430`, proxies Web UI traffic to `magpie web --addr 127.0.0.1:3431`, and enforces `MAGPIE_API_ALLOW_CIDRS` (`fdaa::/16,127.0.0.0/8,::1/128`) on `/v1/*`, `/v1beta/*`, and `/mcp/*` using `Fly-Client-IP`, routing allowed API traffic to `magpie`'s `:3425` gateway.
+- **Public Web UI (`3430`) + Private-only API (`3425` / Flycast)**: Browser Web UI remains publicly accessible via `https://magpie-gateway.fly.dev/?k=<MAGPIE_WEB_KEY>`, while gateway API calls from the public internet receive `403 Forbidden` and private Flycast (`http://magpie-gateway.flycast`) or 6ON (`http://magpie-gateway.internal:3425` with `MAGPIE_ALLOW_IPS="fdaa::/16"`) callers authenticate with Magpie gateway keys (`sk-magpie-key-...`).
 - **Auto-suspend & auto-start**: `[http_service]` uses `auto_stop_machines = "suspend"`, `auto_start_machines = true`, and `min_machines_running = 0`, allowing Fly Proxy to snapshot/suspend idle Machines and resume them automatically on incoming HTTP/API requests.
 - **Persistent storage**: Fly Volume `magpie_data` is mounted at `/config`, preserving `/config/magpie` (settings, providers, gateway keys, routing groups), `/config/home`, `/config/cache`, `/config/data`, and `/config/state`.
 
@@ -64,10 +64,10 @@ mise run gateway-key
 # fly ssh console -C "magpie gateway-key add remote"
 ```
 
-Configure clients with the generated `sk-magpie-key-...` token:
+Configure private Flycast / 6ON clients (such as `pi-bot` and Fly Sprites on the same org network) with the generated `sk-magpie-key-...` token:
 
-- **OpenAI-compatible clients**: `https://magpie-gateway.fly.dev/v1`
-- **Anthropic / Gemini clients**: `https://magpie-gateway.fly.dev`
+- **OpenAI-compatible clients**: `http://magpie-gateway.flycast/v1` (or `http://magpie-gateway.internal:3425/v1` while running)
+- **Anthropic / Gemini clients**: `http://magpie-gateway.flycast` (or `http://magpie-gateway.internal:3425` while running)
 
 ### Fly 6ON Private Network
 

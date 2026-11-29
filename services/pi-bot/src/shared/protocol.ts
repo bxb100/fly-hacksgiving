@@ -1,0 +1,73 @@
+import type { ResolvedGatewayConfig } from "./magpie-config.js";
+
+export type AutoPublishMode = "pr" | "branch" | "none";
+
+export interface MaterializePayload {
+  readonly gatewayBaseUrl: string;
+  readonly owner: string;
+  readonly repo: string;
+  readonly ref: string;
+  readonly destDir: string;
+}
+
+export interface MaterializeResult {
+  readonly sha: string;
+  readonly method: "tarball" | "trees";
+  readonly fileCount: number;
+}
+
+export interface BootstrapRailpackPayload {
+  readonly repoDir: string;
+  readonly outDir: string;
+  readonly runBuild?: boolean;
+}
+
+export interface BootstrapRailpackResult {
+  readonly planPath: string;
+  readonly envJsonPath: string;
+  readonly envShPath: string;
+  readonly executedSteps: readonly string[];
+}
+
+export interface RunnerTaskPayload {
+  readonly outputPath: string;
+  readonly sessionPath: string;
+  readonly repoDir: string;
+  readonly gatewayBaseUrl: string;
+  readonly owner: string;
+  readonly repo: string;
+  readonly baseSha: string;
+  readonly targetSha: string;
+  readonly targetBranch: string;
+  readonly defaultBranch: string;
+  readonly allowedPublishBranch: string | null;
+  readonly deliveryId: string;
+  readonly issueNumber: number;
+  readonly isPullRequest: boolean;
+  readonly isForkPr: boolean;
+  readonly requestId: string;
+  readonly prompt: string;
+  readonly timeoutSeconds: number;
+  readonly maxTurns?: number;
+  readonly autoPublish: AutoPublishMode;
+  readonly gateway: ResolvedGatewayConfig;
+  readonly magpieDir?: string;
+  readonly magpieMcpEnabled?: boolean;
+}
+
+export interface PublishOutcome {
+  readonly branchName: string;
+  readonly commitSha: string;
+  readonly commitUrl?: string;
+  readonly prNumber?: number;
+  readonly prUrl?: string;
+}
+
+export interface RunnerTaskResult {
+  readonly success: boolean;
+  readonly response: string;
+  readonly error?: string;
+  readonly syncMethod?: "none" | "compare" | "tree";
+  readonly published?: PublishOutcome;
+  readonly reports?: readonly string[];
+}

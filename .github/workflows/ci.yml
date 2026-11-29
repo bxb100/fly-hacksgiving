@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pi-bot:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/pi-bot
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: services/pi-bot/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+
+  ingress-guard:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/magpie/cmd/ingress-guard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: go test -v ./...
+
+  infra:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.11.0
+      - run: tofu fmt -check -recursive
+        working-directory: infra
+      - run: tofu init -backend=false && tofu validate
+        working-directory: infra

@@ -31,5 +31,13 @@ description = "List org tokens with expiry and revocation status"
 run = 'fly tokens list --scope org -o "${FLY_ORG:-personal}"'
 
 [tasks."stack:up"]
-description = "Provision infra then deploy Magpie (first-time bootstrap)"
-depends = ["//infra:apply", "//services/magpie:deploy"]
+description = "Provision infra then deploy Magpie and pi-bot (first-time bootstrap)"
+depends = ["//infra:apply", "//services/magpie:deploy", "//services/pi-bot:deploy"]
+
+[tasks."pi-bot:test"]
+description = "Typecheck, build, and test pi-bot"
+depends = ["//services/pi-bot:typecheck", "//services/pi-bot:build", "//services/pi-bot:test"]
+
+[tasks."pi-bot:deploy"]
+description = "Deploy pi-bot to Fly.io"
+depends = ["//services/pi-bot:deploy"]

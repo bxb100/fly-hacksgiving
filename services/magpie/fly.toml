@@ -7,6 +7,8 @@ kill_timeout = "30s"
 
 [env]
 MAGPIE_ADDR = "[::]:3425"
+MAGPIE_ALLOW_IPS = "fdaa::/16"
+MAGPIE_API_ALLOW_CIDRS = "fdaa::/16,127.0.0.0/8,::1/128"
 MAGPIE_PUBLIC_URL = "https://magpie-gateway.fly.dev"
 MAGPIE_DRAIN = "20s"
 

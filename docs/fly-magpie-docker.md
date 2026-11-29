@@ -2,12 +2,12 @@
 
 Technical reference verified against `yetone/magpie` (`Dockerfile`, `internal/gui/web.go`, `internal/gateway/gateway.go`, `internal/gateway/lan.go`, `site/public/docs/zh/docker.html`) and Fly.io platform behavior.
 
-## 1. Single-Port Routing via `onePort` (`3430`)
+## 1. Private-CIDR API Guard (`ingress-guard`) over `3430` + `3425`
 
-- Running `magpie web --addr [::]:3430 --no-open` wraps both the Web UI and `/v1` / `/mcp` gateway handlers inside `webServed` (`onePort` in `internal/gui/web.go`).
-- Fly Proxy `[http_service]` only needs to forward `internal_port = 3430`:
-    - Browser Web UI requests require `MAGPIE_WEB_KEY` (`/?k=...`), which is exchanged for a 400-day cookie (`401` otherwise).
-    - Gateway API requests (`/v1/...`, `/mcp/...`) require an enabled Magpie gateway key (`sk-magpie-key-...`, `401` otherwise).
+- Running `magpie web --addr 127.0.0.1:3431 --no-open` binds the Web UI locally, while `MAGPIE_ADDR = "[::]:3425"` serves the LAN/6PN API listener (guarded by `MAGPIE_ALLOW_IPS = "fdaa::/16"`).
+- `services/magpie/cmd/ingress-guard` listens on Fly Proxy's `internal_port = 3430`:
+    - **Web UI routes** are forwarded to `127.0.0.1:3431` and remain protected by `MAGPIE_WEB_KEY` (`/?k=...`, 400-day cookie).
+    - **Gateway API routes (`/v1/*`, `/v1beta/*`, `/mcp/*`)** check `Fly-Client-IP` against `MAGPIE_API_ALLOW_CIDRS` (`fdaa::/16,127.0.0.0/8,::1/128`), returning `403 Forbidden` to public internet callers while forwarding Flycast/6PN callers to `127.0.0.1:3425` with `X-Forwarded-For` set so gateway keys (`sk-magpie-key-...`) remain enforced.
 
 ## 2. Trusted Origin with `MAGPIE_PUBLIC_URL`
 

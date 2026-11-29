@@ -1,0 +1,146 @@
+import path from "node:path";
+
+import { DEFAULT_MAGPIE_GATEWAY_URL } from "../shared/magpie-config.js";
+import type { AutoPublishMode } from "../shared/protocol.js";
+import { DEFAULT_ASSOCIATIONS } from "../shared/triggers.js";
+
+export interface BotEnv {
+  readonly port: number;
+  readonly dataDir: string;
+  readonly runnerBundlePath: string;
+  readonly githubAppId: string;
+  readonly githubAppPrivateKey: string;
+  readonly githubWebhookSecret: string;
+  readonly spritesToken: string;
+  readonly spritesBaseUrl: string | undefined;
+  readonly spritesGithubGatewayUrl: string;
+  readonly magpieGatewayUrl: string;
+  readonly magpieGatewayKey: string | undefined;
+  readonly magpieGatewayApi: string | undefined;
+  readonly magpieDefaultModel: string | undefined;
+  readonly magpieAgentId: string;
+  readonly onboardingIncludeToken: boolean;
+  readonly syncPollTickSeconds: number;
+  readonly botTrigger: string;
+  readonly botAutoPublish: AutoPublishMode;
+  readonly botAllowBots: boolean;
+  readonly botAllowedAssociations: readonly string[];
+  readonly botAllowedUsers: readonly string[];
+  readonly taskTimeoutSeconds: number;
+  readonly railpackRunBuild: boolean;
+  readonly concurrency: number;
+  readonly jobMaxAttempts: number;
+  readonly jobLeaseSeconds: number;
+  readonly queueMaxPerRepo: number;
+  readonly sessionMaxBytes: number;
+  readonly maxTurns: number;
+}
+
+function requireNonEmpty(env: Record<string, string | undefined>, name: string): string {
+  const val = env[name]?.trim();
+  if (!val) {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return val;
+}
+
+function normalizePrivateKey(raw: string): string {
+  // Fly secrets often store PEM keys with literal `\n` escapes or base64 encoding.
+  const trimmed = raw.trim();
+  if (trimmed.includes("-----BEGIN")) {
+    return trimmed.replace(/\\n/g, "\n");
+  }
+  const decoded = Buffer.from(trimmed, "base64").toString("utf8");
+  if (decoded.includes("-----BEGIN")) {
+    return decoded;
+  }
+  return trimmed;
+}
+
+function parseBool(raw: string | undefined, fallback: boolean): boolean {
+  if (!raw) return fallback;
+  const v = raw.trim().toLowerCase();
+  if (["true", "1", "yes", "on"].includes(v)) return true;
+  if (["false", "0", "no", "off"].includes(v)) return false;
+  return fallback;
+}
+
+function parseCsvList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function parseAutoPublish(raw: string | undefined): AutoPublishMode {
+  const v = raw?.trim().toLowerCase();
+  if (v === "branch" || v === "none" || v === "pr") return v;
+  return "pr";
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const n = Number.parseInt(raw ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+export function resolveSpritesGithubGatewayUrl(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const explicit = env.SPRITES_GITHUB_GATEWAY_URL?.trim();
+  const base = (explicit && explicit.length > 0
+    ? explicit
+    : "https://api.sprites.dev/v1/gateway/github"
+  ).replace(/\/+$/, "");
+
+  const connId = env.SPRITES_GITHUB_CONNECTION_ID?.trim();
+  if (connId && !base.endsWith(`/${connId}`)) {
+    return `${base}/${encodeURIComponent(connId)}`;
+  }
+  return base;
+}
+
+export function loadBotEnv(
+  env: Record<string, string | undefined> = process.env,
+  defaultRunnerPath = path.resolve(process.cwd(), "dist/runner.mjs"),
+): BotEnv {
+  const port = parsePositiveInt(env.PORT, 8080);
+  const timeout = parsePositiveInt(env.BOT_TASK_TIMEOUT_SECONDS, 600);
+  const associations = parseCsvList(env.BOT_ALLOWED_ASSOCIATIONS);
+
+  return {
+    port,
+    dataDir: path.resolve(env.DATA_DIR?.trim() || "/data"),
+    runnerBundlePath: path.resolve(env.PI_BOT_RUNNER_PATH?.trim() || defaultRunnerPath),
+    githubAppId: requireNonEmpty(env, "GITHUB_APP_ID"),
+    githubAppPrivateKey: normalizePrivateKey(requireNonEmpty(env, "GITHUB_APP_PRIVATE_KEY")),
+    githubWebhookSecret: requireNonEmpty(env, "GITHUB_WEBHOOK_SECRET"),
+    spritesToken: requireNonEmpty(env, "SPRITES_TOKEN"),
+    spritesBaseUrl: env.SPRITES_API_URL?.trim() || undefined,
+    spritesGithubGatewayUrl: resolveSpritesGithubGatewayUrl(env),
+    magpieGatewayUrl: (env.MAGPIE_GATEWAY_URL?.trim() || DEFAULT_MAGPIE_GATEWAY_URL).replace(
+      /\/+$/,
+      "",
+    ),
+    magpieGatewayKey: env.MAGPIE_GATEWAY_KEY?.trim() || undefined,
+    magpieGatewayApi: env.MAGPIE_GATEWAY_API?.trim() || undefined,
+    magpieDefaultModel: env.MAGPIE_DEFAULT_MODEL?.trim() || undefined,
+    magpieAgentId: env.MAGPIE_AGENT_ID?.trim() || "pi",
+    onboardingIncludeToken: parseBool(env.BOT_ONBOARDING_INCLUDE_TOKEN, true),
+    syncPollTickSeconds: parsePositiveInt(env.PI_BOT_SYNC_TICK_SECONDS, 30),
+    botTrigger: env.BOT_TRIGGER?.trim() || "@pi-bot",
+    botAutoPublish: parseAutoPublish(env.BOT_AUTO_PUBLISH),
+    botAllowBots: parseBool(env.BOT_ALLOW_BOTS, false),
+    botAllowedAssociations:
+      associations.length > 0 ? associations : [...DEFAULT_ASSOCIATIONS],
+    botAllowedUsers: parseCsvList(env.BOT_ALLOWED_USERS),
+    taskTimeoutSeconds: timeout,
+    railpackRunBuild: parseBool(env.RAILPACK_RUN_BUILD, false),
+    concurrency: parsePositiveInt(env.PI_BOT_CONCURRENCY, 2),
+    jobMaxAttempts: parsePositiveInt(env.PI_BOT_JOB_MAX_ATTEMPTS, 3),
+    jobLeaseSeconds: parsePositiveInt(env.PI_BOT_LEASE_SECONDS, 900),
+    queueMaxPerRepo: parsePositiveInt(env.PI_BOT_QUEUE_MAX_PER_REPO, 10),
+    sessionMaxBytes: parsePositiveInt(env.PI_BOT_SESSION_MAX_BYTES, 64 * 1024 * 1024),
+    maxTurns: parsePositiveInt(env.BOT_MAX_TURNS, 200),
+  };
+}
