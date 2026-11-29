@@ -1,0 +1,8 @@
+[files]
+extend-exclude = [
+  "vendor/",
+  "services/pi-bot/vendor/",
+]
+
+[default.extend-words]
+pn = "pn"
