@@ -1,0 +1,87 @@
+# GitHub App Coding Bots
+
+A Fly.io-hosted GitHub App coding assistant built on **Fly Sprites**, **GitHub Sprites Connector**, **Railpack**, **`@earendil-works/pi-durable`**, and **`magpie-gateway`**.
+
+## System Architecture
+
+```mermaid
+flowchart LR
+  GitHub["GitHub<br/>webhooks · API"]
+  Connector["Sprites Connector<br/>tokenless git"]
+  Bot["pi-bot<br/>webhook · queue · orchestrator"]
+  Magpie["magpie-gateway<br/>LLM + MCP"]
+  Sprite["Fly Sprite (per repo)<br/>runner.mjs · /workspace"]
+
+  GitHub -- "signed webhooks" --> Bot
+  Bot -- "comments · reactions · PRs" --> GitHub
+  Bot -- "restore checkpoint · execFile" --> Sprite
+  Sprite -- "git sync & publish" --> Connector
+  Connector --> GitHub
+  Sprite -- "chat completions · MCP" --> Magpie
+  Bot -. "library · tools/list" .-> Magpie
+```
+
+## Workflows
+
+### 1. `@pi-bot` Task Execution Flow
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor User
+  participant GH as GitHub
+  participant Bot as pi-bot
+  participant Sprite as Fly Sprite
+  participant Magpie as magpie-gateway
+
+  User->>GH: mention @pi-bot
+  GH->>Bot: signed webhook
+  Bot->>GH: 202 + eyes reaction
+  Bot->>Bot: enqueue per-repo job
+
+  opt first run or stale checkpoint
+    Bot->>Sprite: bootstrap runner + magpie config
+  end
+
+  Bot->>Sprite: restore checkpoint + exec runner.mjs
+  Sprite->>GH: tokenless git sync via Connector
+  Sprite->>Magpie: chat completions + MCP tools
+  opt publish approved (not fork PRs)
+    Sprite->>GH: push branch + open/update PR
+  end
+  Sprite-->>Bot: session + output.json
+  Bot->>GH: reply comment + reaction
+```
+
+### 2. Renovate-Style `.magpie.yaml` Onboarding, Drift Sync & Snapshot Refresh
+
+```mermaid
+flowchart TD
+  Push["push to default branch"] --> HasConfig{".magpie.yaml?"}
+  HasConfig -- "yes" --> Poll["periodic drift check<br/>library ETag + MCP hash"]
+  HasConfig -- "no" --> Ignored{"repo ignored?"}
+  Ignored -- "yes" --> Wait["wait for recheck"]
+  Ignored -- "no" --> Onboard["open/update Configure PR"]
+
+  Onboard -- "merged" --> Refresh["refresh_snapshot"]
+  Onboard -- "closed unmerged" --> OptOut["mark ignored + recheck comment"]
+  OptOut -- "checkbox ticked" --> Onboard
+
+  Poll -- "no drift" --> Poll
+  Poll -- "drift" --> SyncPR["open/update Magpie sync PR"]
+  SyncPR -- "merged" --> Refresh
+  Refresh --> Rebuild["rebuild base checkpoint"]
+  Rebuild --> Poll
+```
+
+## Components & Documentation
+
+| Component | Path | Purpose |
+| :- | :- | :- |
+| `pi-bot` Control Plane & Runner | [`services/pi-bot/`](services/pi-bot/README.md) | Webhook server, SQLite queue/sessions, `MagpieSyncManager`, `JobOrchestrator`, and Sprite `runner.mjs` |
+| `magpie-gateway` & `ingress-guard` | [`services/magpie/`](services/magpie/README.md) | LLM/MCP gateway with Flycast/6PN CIDR guard (`:3425` API, `:3430` public Web UI) |
+| OpenTofu Infrastructure | [`infra/main.tf`](infra/main.tf) | Fly apps, protected volumes (`prevent_destroy = true`), and write-only secrets |
+| Architecture Research | [`research/fly-sprites-pi-bot-architecture.md`](research/fly-sprites-pi-bot-architecture.md) | Design decisions, Connector fallback, Railpack execution, and security boundaries |
+| Deployment Guides | [`docs/pi-bot-setup.md`](docs/pi-bot-setup.md) | GitHub App, Sprites Connector, OpenTofu, and `fly deploy` setup steps |
+| Magpie Guard Notes | [`docs/fly-magpie-docker.md`](docs/fly-magpie-docker.md) | Container build, `ingress-guard`, and volume/port configuration |
+| Cost & Sizing Notes | [`price.md`](price.md) | Published Fly.io rates, Free plan cliff, and sizing scenarios |
