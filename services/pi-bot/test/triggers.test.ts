@@ -7,30 +7,47 @@ import {
 } from "../src/shared/triggers.js";
 
 describe("extractMentionPrompt", () => {
-  it("extracts prompt following @pi-bot or /pi-bot", () => {
-    expect(extractMentionPrompt("@pi-bot fix the failing test")).toBe(
+  it("extracts prompt following the default /pi trigger", () => {
+    expect(extractMentionPrompt("/pi fix the failing test")).toBe(
       "fix the failing test",
     );
-    expect(extractMentionPrompt("Hello team, /pi-bot: review this PR")).toBe(
+    expect(extractMentionPrompt("Hello team, /pi: review this PR")).toBe(
       "review this PR",
     );
   });
 
+  it("does not match @pi, /pi-bot, paths, or URLs when trigger is /pi", () => {
+    expect(extractMentionPrompt("@pi fix it")).toBeNull();
+    expect(extractMentionPrompt("/pi-bot fix it")).toBeNull();
+    expect(extractMentionPrompt("/pi/foo bar")).toBeNull();
+    expect(extractMentionPrompt("https://example.com/pi")).toBeNull();
+  });
+
   it("ignores mentions inside fenced code blocks and quoted lines", () => {
     const body = [
-      "> @pi-bot do not run from quote",
+      "> /pi do not run from quote",
       "```md",
-      "@pi-bot inside code fence",
+      "/pi inside code fence",
       "```",
       "Nothing actionable here.",
     ].join("\n");
     expect(extractMentionPrompt(body)).toBeNull();
   });
 
-  it("falls back to surrounding text when trigger appears at the end", () => {
-    expect(extractMentionPrompt("Please explain this error @pi-bot")).toBe(
+  it("falls back to surrounding text or default cue when trigger has no trailing prompt", () => {
+    expect(extractMentionPrompt("Please explain this error /pi")).toBe(
       "Please explain this error",
     );
+    expect(extractMentionPrompt("/pi")).toBe(
+      "Please inspect this issue/pull request and assist based on the thread context.",
+    );
+  });
+
+  it("respects explicit @ prefix and accepts both prefixes when configured without a prefix", () => {
+    expect(extractMentionPrompt("@pi-bot hi", "@pi-bot")).toBe("hi");
+    expect(extractMentionPrompt("/pi-bot hi", "@pi-bot")).toBeNull();
+    expect(extractMentionPrompt("/pi hi", "pi")).toBe("hi");
+    expect(extractMentionPrompt("@pi hi", "pi")).toBe("hi");
   });
 });
 

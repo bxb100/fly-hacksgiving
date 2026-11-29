@@ -269,7 +269,7 @@ function makeEnv(tmpDir: string, runnerPath: string, pem: string, overrides: Par
     magpieAgentId: "pi",
     onboardingIncludeToken: true,
     syncPollTickSeconds: 30,
-    botTrigger: "@pi-bot",
+    botTrigger: "/pi",
     botAutoPublish: "pr",
     botAllowBots: false,
     botAllowedAssociations: ["OWNER", "MEMBER", "COLLABORATOR"],
@@ -360,7 +360,7 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       log: () => {},
     });
 
-    const server = createWebhookServer({ env, db, orchestrator, magpieSync });
+    const server = createWebhookServer({ env, db, orchestrator, magpieSync, log: () => {} });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
     const addr = server.address();
     if (!addr || typeof addr === "string") throw new Error("Failed to bind server");
@@ -381,7 +381,7 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       },
       comment: {
         id: 101,
-        body: "@pi-bot please inspect",
+        body: "/pi please inspect",
         user: { login: "alice", type: "User" },
         author_association: "OWNER",
       },
@@ -456,7 +456,7 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       },
       comment: {
         id: 102,
-        body: "@pi-bot follow up",
+        body: "/pi follow up",
         user: { login: "alice", type: "User" },
         author_association: "OWNER",
       },
@@ -494,7 +494,7 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       },
       comment: {
         id: 103,
-        body: "@pi-bot review fork",
+        body: "/pi review fork",
         user: { login: "alice", type: "User" },
         author_association: "OWNER",
       },
@@ -528,7 +528,7 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       },
       comment: {
         id: 104,
-        body: "@pi-bot after gc",
+        body: "/pi after gc",
         user: { login: "alice", type: "User" },
         author_association: "OWNER",
       },
@@ -753,6 +753,174 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     await orchestrator.stop();
     await failingOrch.stop();
     db3.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("logs webhook rejections, ignore reasons, and accepted jobs without leaking secrets or bodies", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-whlog-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const env = makeEnv(tmpDir, runnerPath, pem);
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const logs: string[] = [];
+    let kicks = 0;
+
+    const server = createWebhookServer({
+      env,
+      db,
+      orchestrator: {
+        kick: () => {
+          kicks += 1;
+        },
+      } as unknown as JobOrchestrator,
+      log: (msg) => logs.push(msg),
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Failed to bind server");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const sign = (payloadStr: string) =>
+      `sha256=${createHmac("sha256", env.githubWebhookSecret).update(payloadStr).digest("hex")}`;
+
+    const baseRepo = {
+      name: "app",
+      full_name: "acme/app",
+      default_branch: "main",
+      owner: { login: "acme" },
+    };
+
+    // 1. Invalid signature -> 401
+    const res1 = await fetch(`${baseUrl}/webhook`, {
+      method: "POST",
+      headers: {
+        "X-GitHub-Event": "issues",
+        "X-GitHub-Delivery": "del-sig",
+        "X-Hub-Signature-256": "sha256=bad",
+      },
+      body: "{}",
+    });
+    expect(res1.status).toBe(401);
+
+    // 2. Unsupported event/action (issues.edited) -> 200 ignored
+    const editedIssueBody = JSON.stringify({
+      action: "edited",
+      installation: { id: 1 },
+      repository: baseRepo,
+      issue: {
+        number: 7,
+        title: "Edited",
+        body: "/pi edited secret-body-should-not-log",
+        user: { login: "alice", type: "User" },
+        author_association: "OWNER",
+      },
+    });
+    const res2 = await fetch(`${baseUrl}/webhook`, {
+      method: "POST",
+      headers: {
+        "X-GitHub-Event": "issues",
+        "X-GitHub-Delivery": "del-edit",
+        "X-Hub-Signature-256": sign(editedIssueBody),
+      },
+      body: editedIssueBody,
+    });
+    expect(res2.status).toBe(200);
+
+    // 3. Trigger not matched (@pi when expected=/pi) -> 200 ignored
+    const wrongTriggerBody = JSON.stringify({
+      action: "created",
+      installation: { id: 1 },
+      repository: baseRepo,
+      issue: { number: 7, title: "Issue", body: "", user: { login: "alice", type: "User" } },
+      comment: {
+        id: 201,
+        body: "@pi please check",
+        user: { login: "alice", type: "User" },
+        author_association: "OWNER",
+      },
+    });
+    const res3 = await fetch(`${baseUrl}/webhook`, {
+      method: "POST",
+      headers: {
+        "X-GitHub-Event": "issue_comment",
+        "X-GitHub-Delivery": "del-trig",
+        "X-Hub-Signature-256": sign(wrongTriggerBody),
+      },
+      body: wrongTriggerBody,
+    });
+    expect(res3.status).toBe(200);
+
+    // 4. Unauthorized author (CONTRIBUTOR) -> 200 ignored
+    const unauthBody = JSON.stringify({
+      action: "created",
+      installation: { id: 1 },
+      repository: baseRepo,
+      issue: { number: 7, title: "Issue", body: "", user: { login: "alice", type: "User" } },
+      comment: {
+        id: 202,
+        body: "/pi hello",
+        user: { login: "outsider", type: "User" },
+        author_association: "CONTRIBUTOR",
+      },
+    });
+    const res4 = await fetch(`${baseUrl}/webhook`, {
+      method: "POST",
+      headers: {
+        "X-GitHub-Event": "issue_comment",
+        "X-GitHub-Delivery": "del-auth",
+        "X-Hub-Signature-256": sign(unauthBody),
+      },
+      body: unauthBody,
+    });
+    expect(res4.status).toBe(200);
+
+    // 5. Authorized /pi comment -> 202 accepted + enqueued
+    const okBody = JSON.stringify({
+      action: "created",
+      installation: { id: 1 },
+      repository: baseRepo,
+      issue: { number: 7, title: "Issue", body: "", user: { login: "alice", type: "User" } },
+      comment: {
+        id: 203,
+        body: "/pi fix it",
+        user: { login: "alice", type: "User" },
+        author_association: "OWNER",
+      },
+    });
+    const res5 = await fetch(`${baseUrl}/webhook`, {
+      method: "POST",
+      headers: {
+        "X-GitHub-Event": "issue_comment",
+        "X-GitHub-Delivery": "del-ok",
+        "X-Hub-Signature-256": sign(okBody),
+      },
+      body: okBody,
+    });
+    expect(res5.status).toBe(202);
+    expect(kicks).toBe(1);
+
+    expect(logs[0]).toContain("status=401 reason=invalid_signature event=issues delivery=del-sig");
+    expect(logs[1]).toContain(
+      "webhook ignored: event=issues.edited delivery=del-edit target=acme/app#7 reason=unsupported_event_or_action (issues.edited)",
+    );
+    expect(logs[2]).toContain(
+      "webhook ignored: event=issue_comment.created delivery=del-trig target=acme/app#7 reason=trigger_not_matched (expected=/pi)",
+    );
+    expect(logs[3]).toContain(
+      "webhook ignored: event=issue_comment.created delivery=del-auth target=acme/app#7 reason=unauthorized_author (user=outsider, type=User, assoc=CONTRIBUTOR)",
+    );
+    expect(logs[4]).toContain(
+      "webhook accepted: event=issue_comment.created delivery=del-ok target=acme/app#7 actor=alice enqueued=true",
+    );
+    expect(logs.join("\n")).not.toContain("secret-body-should-not-log");
+    expect(logs.join("\n")).not.toContain(env.githubWebhookSecret);
+
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 });

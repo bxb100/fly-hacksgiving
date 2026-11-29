@@ -23,7 +23,7 @@ flowchart LR
 
 ## Workflows
 
-### 1. `@pi-bot` Task Execution Flow
+### 1. `/pi` Task Execution Flow
 
 ```mermaid
 sequenceDiagram
@@ -34,7 +34,7 @@ sequenceDiagram
   participant Sprite as Fly Sprite
   participant Magpie as magpie-gateway
 
-  User->>GH: mention @pi-bot
+  User->>GH: comment /pi ...
   GH->>Bot: signed webhook
   Bot->>GH: 202 + eyes reaction
   Bot->>Bot: enqueue per-repo job

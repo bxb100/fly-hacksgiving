@@ -187,7 +187,7 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
       magpieAgentId: "pi",
       onboardingIncludeToken: true,
       syncPollTickSeconds: 30,
-      botTrigger: "@pi-bot",
+      botTrigger: "/pi",
       botAutoPublish: "pr",
       botAllowBots: false,
       botAllowedAssociations: ["OWNER", "MEMBER", "COLLABORATOR"],

@@ -128,7 +128,7 @@ export function loadBotEnv(
     magpieAgentId: env.MAGPIE_AGENT_ID?.trim() || "pi",
     onboardingIncludeToken: parseBool(env.BOT_ONBOARDING_INCLUDE_TOKEN, true),
     syncPollTickSeconds: parsePositiveInt(env.PI_BOT_SYNC_TICK_SECONDS, 30),
-    botTrigger: env.BOT_TRIGGER?.trim() || "@pi-bot",
+    botTrigger: env.BOT_TRIGGER?.trim() || "/pi",
     botAutoPublish: parseAutoPublish(env.BOT_AUTO_PUBLISH),
     botAllowBots: parseBool(env.BOT_ALLOW_BOTS, false),
     botAllowedAssociations:

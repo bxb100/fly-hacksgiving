@@ -24,23 +24,27 @@ function stripNonTriggerMarkdown(body: string): string {
 
 /**
  * Extract an actionable prompt from a GitHub issue, PR description, or comment.
- * Supports `@bot ...` and `/bot ...` (when trigger starts with `@` or `/`).
- * Returns `null` if no trigger is present.
+ * Defaults to `/pi`. When `trigger` starts with `/` or `@`, only that exact
+ * prefix is matched (e.g. `/pi` does not match `@pi`); otherwise both `@` and
+ * `/` prefixes are accepted. Returns `null` if no trigger is present.
  */
 export function extractMentionPrompt(
   body: string | null | undefined,
-  trigger = "@pi-bot",
+  trigger = "/pi",
 ): string | null {
   if (!body) return null;
   const trimmedTrigger = trigger.trim();
   if (!trimmedTrigger) return null;
 
-  const bareName = trimmedTrigger.replace(/^[@/]/, "");
+  const explicitPrefix =
+    trimmedTrigger[0] === "/" || trimmedTrigger[0] === "@" ? trimmedTrigger[0] : null;
+  const bareName = explicitPrefix ? trimmedTrigger.slice(1) : trimmedTrigger;
   if (!bareName) return null;
 
+  const prefixPattern = explicitPrefix ? escapeRegex(explicitPrefix) : "[@/]";
   const cleaned = stripNonTriggerMarkdown(body);
   const pattern = new RegExp(
-    `(?:^|[\\s(])([@/]${escapeRegex(bareName)})(?=$|[\\s:,;.!?\\)\\]])([\\s\\S]*)`,
+    `(?:^|[\\s(])(${prefixPattern}${escapeRegex(bareName)})(?=$|[\\s:,;.!?\\)\\]])([\\s\\S]*)`,
     "i",
   );
   const match = pattern.exec(cleaned);
@@ -51,10 +55,16 @@ export function extractMentionPrompt(
     return remainder;
   }
 
-  // When someone posts only `@pi-bot`, fall back to the cleaned message body
-  // excluding the trigger token so the agent still receives a non-empty cue.
+  // When someone posts only the trigger token (e.g. `/pi`), fall back to the
+  // cleaned message body excluding the trigger token so the agent still receives a non-empty cue.
   const withoutTrigger = cleaned
-    .replace(new RegExp(`[@/]${escapeRegex(bareName)}`, "gi"), "")
+    .replace(
+      new RegExp(
+        `(^|[\\s(])${prefixPattern}${escapeRegex(bareName)}(?=$|[\\s:,;.!?\\)\\]])`,
+        "gi",
+      ),
+      "$1",
+    )
     .trim();
   return withoutTrigger.length > 0
     ? withoutTrigger
