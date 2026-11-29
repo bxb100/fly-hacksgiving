@@ -1,6 +1,6 @@
 # GitHub App Coding Bots
 
-A Fly.io-hosted GitHub App coding assistant built on **Fly Sprites**, **GitHub Sprites Connector**, **Railpack**, **`@earendil-works/pi-durable`**, and **`magpie-gateway`**.
+A [Fly.io](https://fly.io/r/48zkxs6g)-hosted GitHub App coding assistant built on **Fly Sprites**, **GitHub Sprites Connector**, **Railpack**, **`@earendil-works/pi-durable`**, and **`magpie-gateway`**.
 
 ## System Architecture
 

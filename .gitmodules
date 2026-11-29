@@ -1,0 +1,3 @@
+[submodule "vendor/sprites-fly6pn"]
+	path = vendor/sprites-fly6pn
+	url = http://github.com/symkat/sprites-fly6pn
