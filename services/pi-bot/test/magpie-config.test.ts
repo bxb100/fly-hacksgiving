@@ -79,7 +79,7 @@ describe("resolveGatewayConfig & resolveGatewayToken", () => {
     expect(resolved.modelId).toBe("claude-sonnet-4-6");
   });
 
-  it("prefers gateway settings and token from .magpie.yaml over env fallbacks", () => {
+  it("prefers gateway settings and token from .github/magpie.yaml over env fallbacks", () => {
     const cfg = parseMagpieYaml(
       [
         "gateway:",

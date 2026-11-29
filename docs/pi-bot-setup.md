@@ -12,7 +12,7 @@ Deploy `services/pi-bot` on Fly.io to run a `@bot` coding agent backed by **Fly 
 3. A GitHub App installed on target repositories.
 4. A **GitHub Sprites Connector** configured at your Fly organization level with an access policy allowing `pi-*` Sprites to call GitHub API routes.
 
-## 2. Renovate-Style Repository Configuration (`.magpie.yaml`)
+## 2. Renovate-Style Repository Configuration (`.github/magpie.yaml`)
 
 Repositories are onboarded and kept in sync through Renovate-style Pull Requests:
 
@@ -30,12 +30,12 @@ sync:
   mcp_tools_hash: "..."
 ```
 
-- **Onboarding PR (`Configure Magpie`)**: When a commit is pushed to a repository's default branch without `.magpie.yaml`, `pi-bot` opens a `Configure Magpie` PR on `pi-bot/configure-magpie`.
+- **Onboarding PR (`Configure Magpie`)**: When a commit is pushed to a repository's default branch without `.github/magpie.yaml`, `pi-bot` opens a `Configure Magpie` PR on `pi-bot/configure-magpie`.
     - **Merging** activates the repository and builds its initial Fly Sprite base checkpoint (`repo_rev` + Railpack + Magpie `AGENTS.md` & `skills`).
     - **Closing without merging** pauses checks for that repository and posts a comment with a `- [ ] Recheck this repository...` checkbox. Ticking `[x]` re-enables onboarding and opens a new PR.
 - **Periodic Drift Sync (`interval_minutes`, default `3`)**: `pi-bot` polls `GET /v1/magpie/library` (using `If-None-Match` -> `304`) and `POST /mcp/magpie/hub` (`tools/list`). When Magpie changes, `pi-bot` opens or updates a `Update Magpie configuration` PR on `pi-bot/magpie-sync` without altering the active Sprite checkpoint.
 - **PR Merge Refresh**: Whenever a PR merges into the default branch (including `Configure Magpie`, `Update Magpie configuration`, or feature PRs), `pi-bot` refreshes the Fly Sprite base checkpoint (`repo_rev`, `base_checkpoint_id`, `magpie_library_etag`).
-- Minimal `.magpie.yaml` (`model: claude-sonnet-4-6`) remains supported for manually configured repositories.
+- Minimal `.github/magpie.yaml` (`model: claude-sonnet-4-6`) remains supported for manually configured repositories.
 
 ## 3. GitHub App Configuration
 
@@ -44,7 +44,7 @@ Create a GitHub App with:
 - **Webhook URL**: `https://<pi-bot-app>.fly.dev/webhook`
 - **Webhook secret**: random 32-byte hex string (`GITHUB_WEBHOOK_SECRET`)
 - **Repository Permissions**:
-    - `Contents`: Read & write (control plane opens Onboarding and Magpie Sync PRs for `.magpie.yaml`; Sprites never receive App tokens)
+    - `Contents`: Read & write (control plane opens Onboarding and Magpie Sync PRs for `.github/magpie.yaml`; Sprites never receive App tokens)
     - `Issues`: Read & write (comments & reactions)
     - `Pull requests`: Read & write (Onboarding/Sync PRs, diff context, comments & reactions)
     - `Metadata`: Read-only
@@ -66,13 +66,13 @@ No GitHub App private key, installation token, or PAT is ever passed into a Spri
 ## 5. Connecting `pi-bot` & Sprites to `magpie-gateway`
 
 - **Private Flycast (Default)**: `MAGPIE_GATEWAY_URL=http://magpie-gateway.flycast` routes traffic over Fly's private 6ON network (`fdaa::/16`), waking `magpie-gateway` automatically while keeping `/v1/*` and `/mcp/*` blocked on the public internet via `ingress-guard`.
-- **Gateway Key**: Set `MAGPIE_GATEWAY_KEY` (`sk-magpie-key-...`) as a Fly secret on `pi-bot` (used for onboarding and as fallback when `.magpie.yaml` omits `gateway.token`).
+- **Gateway Key**: Set `MAGPIE_GATEWAY_KEY` (`sk-magpie-key-...`) as a Fly secret on `pi-bot` (used for onboarding and as fallback when `.github/magpie.yaml` omits `gateway.token`).
 
 ### Operational Tuning Variables
 
 - `MAGPIE_DEFAULT_MODEL`: default model written into Onboarding PRs (falls back to `GET /v1/magpie/agent-models` / `GET /v1/models`, then `claude-sonnet-4-6`).
 - `MAGPIE_AGENT_ID` (default `pi`): agent ID queried from `/v1/magpie/agent-models`.
-- `BOT_ONBOARDING_INCLUDE_TOKEN` (default `true`): include `gateway.token` in generated Onboarding PR `.magpie.yaml`.
+- `BOT_ONBOARDING_INCLUDE_TOKEN` (default `true`): include `gateway.token` in generated Onboarding PR `.github/magpie.yaml`.
 - `PI_BOT_SYNC_TICK_SECONDS` (default `30`): scheduler tick interval for scanning due repositories.
 - `PI_BOT_CONCURRENCY` (default `2`): concurrent repository workers (jobs within the same repository remain strictly serialized).
 - `PI_BOT_JOB_MAX_ATTEMPTS` (default `3`): crash-loop limit before marking an interrupted/expired job as failed.

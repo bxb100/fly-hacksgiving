@@ -34,7 +34,7 @@ Moving from ephemeral GitHub Actions runners to Fly.io + Fly Sprites changes thr
 To eliminate GitHub token exfiltration risks inside agent sandboxes:
 
 - **Control Plane vs. Sandbox Split**:
-    - The GitHub App private key and installation access tokens live strictly in the Fly.io bot control plane (used for webhook metadata, `.magpie.yaml` reads, reactions, and comments).
+    - The GitHub App private key and installation access tokens live strictly in the Fly.io bot control plane (used for webhook metadata, `.github/magpie.yaml` reads, reactions, and comments).
     - No GitHub token or SSH key is ever injected into the Sprite environment or filesystem.
 - **Sprites Gateway Proxy**:
     - Inside the Sprite, all GitHub requests go through `SPRITES_GITHUB_GATEWAY_URL` (default `https://api.sprites.dev/v1/gateway/github`, or scoped with a connection ID).
@@ -56,15 +56,15 @@ Fly Sprites run as Firecracker microVMs without requiring a Docker daemon:
     - `copy`: performs local directory copies when no external OCI image is referenced.
 - Exports the resolved `PATH` and `deploy.variables` to `/opt/pi-bot/env.sh` and `/opt/pi-bot/env.json` before taking the Sprite base checkpoint.
 
-## 5. Renovate-Style `.magpie.yaml`, Private-CIDR Gateway & Sync
+## 5. Renovate-Style `.github/magpie.yaml`, Private-CIDR Gateway & Sync
 
 - `services/magpie` runs `cmd/ingress-guard` in front of `magpie` (`:3430` public Web UI with `MAGPIE_WEB_KEY`, while `/v1/*`, `/v1beta/*`, and `/mcp/*` API routes are restricted via `Fly-Client-IP` to `MAGPIE_API_ALLOW_CIDRS="fdaa::/16,127.0.0.0/8,::1/128"`, routing allowed API traffic to `:3425` with `MAGPIE_ALLOW_IPS="fdaa::/16"`).
-- Because the API is private-network-only (Flycast `http://magpie-gateway.flycast` / 6ON), repositories can safely store `.magpie.yaml` containing `gateway.url`, `gateway.token`, `model`, and `sync` (`interval_minutes: 3`, `library_etag`, `instructions_active`, `skills`, `mcp_tools_hash`) — never Fly Sprite checkpoint IDs.
+- Because the API is private-network-only (Flycast `http://magpie-gateway.flycast` / 6ON), repositories can safely store `.github/magpie.yaml` containing `gateway.url`, `gateway.token`, `model`, and `sync` (`interval_minutes: 3`, `library_etag`, `instructions_active`, `skills`, `mcp_tools_hash`) — never Fly Sprite checkpoint IDs.
 - **Onboarding & Drift Sync PRs**:
-    - Pushing to a default branch without `.magpie.yaml` opens a `Configure Magpie` PR (`pi-bot/configure-magpie`). Closing it without merging marks the repository `ignored` and posts a `<!-- pi-bot:onboarding-recheck -->` checkbox comment to opt back in.
+    - Pushing to a default branch without `.github/magpie.yaml` opens a `Configure Magpie` PR (`pi-bot/configure-magpie`). Closing it without merging marks the repository `ignored` and posts a `<!-- pi-bot:onboarding-recheck -->` checkbox comment to opt back in.
     - Active repositories are checked every `sync.interval_minutes` (default `3`) against `GET /v1/magpie/library` (`If-None-Match` -> `304`) and `POST /mcp/magpie/hub` (`tools/list`). Drift opens/updates a `Update Magpie configuration` PR (`pi-bot/magpie-sync`).
     - Merging any PR into `default_branch` enqueues `refresh_snapshot`, rebuilding the Fly Sprite base checkpoint (`repo_rev` + Railpack + `/opt/pi-bot/magpie/{AGENTS.md,skills/*}` + `base_checkpoint_id`).
-- On fork pull requests, `.magpie.yaml` is always fetched from the base branch to prevent untrusted PR modifications from redirecting model selection.
+- On fork pull requests, `.github/magpie.yaml` is always fetched from the base branch to prevent untrusted PR modifications from redirecting model selection.
 - `MAGPIE_GATEWAY_KEY` (or `gateway.token`) is injected transiently on `sprite.execFile("node", ...)` for `run-task`, stripped from `NodeExecutionEnv` before any agent `bash` tool spawns, and bounded by `magpie-gateway`'s private-CIDR guard.
 - **Branch, Context & Symlink Guardrails**:
     - Work branches for Issues (`pi-bot/issue-<n>`) are resolved and synced on follow-up runs so commits remain fast-forwardable; publishing to the default branch, protected branches, or outside the allowed work branch is rejected in both the tool and `GitHubConnectorClient`.

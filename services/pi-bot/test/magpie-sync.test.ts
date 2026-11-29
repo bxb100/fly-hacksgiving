@@ -17,7 +17,7 @@ import {
   RECHECK_MARKER,
 } from "../src/server/magpie-sync.js";
 import type { JobOrchestrator } from "../src/server/orchestrator.js";
-import { parseMagpieYaml } from "../src/shared/magpie-config.js";
+import { MAGPIE_CONFIG_PATH, parseMagpieYaml } from "../src/shared/magpie-config.js";
 
 class MockGitHubForSync extends GitHubAppClient {
   readonly files = new Map<string, string>();
@@ -213,7 +213,7 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
 
     const syncMgr = new MagpieSyncManager({ env, db, github, orchestrator, log: () => {} });
 
-    // 1. Push to new repo without .magpie.yaml opens Configure Magpie PR
+    // 1. Push to new repo without .github/magpie.yaml opens Configure Magpie PR
     const push1 = await syncMgr.handleDefaultBranchPush({
       installationId: 1,
       owner: "acme",
@@ -222,7 +222,7 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
     });
     expect(push1.action).toBe("onboarded");
     expect(push1.prNumber).toBe(1);
-    const onboardedYaml = github.files.get(`${ONBOARDING_BRANCH}:.magpie.yaml`)!;
+    const onboardedYaml = github.files.get(`${ONBOARDING_BRANCH}:${MAGPIE_CONFIG_PATH}`)!;
     const onboardedCfg = parseMagpieYaml(onboardedYaml);
     expect(onboardedCfg.model).toBe("group/smart");
     expect(onboardedCfg.gateway?.token).toBe("sk-magpie-key-sync");
@@ -274,7 +274,7 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
     expect(github.comments[0]!.body).toContain("- [ ] <!-- pi-bot:recheck -->");
 
     // 4. Merging onboarding PR activates repo & enqueues refresh_snapshot
-    github.files.set("main:.magpie.yaml", onboardedYaml);
+    github.files.set(`main:${MAGPIE_CONFIG_PATH}`, onboardedYaml);
     const mergeRes = await syncMgr.handlePullRequestClosed({
       installationId: 1,
       owner: "acme",
@@ -308,14 +308,14 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
     const drift = await syncMgr.checkRepoDrift(db.getRepoOnboarding("acme/app")!);
     expect(drift.drifted).toBe(true);
     expect(drift.prNumber).toBe(2);
-    const syncYaml = github.files.get(`${MAGPIE_SYNC_BRANCH}:.magpie.yaml`)!;
+    const syncYaml = github.files.get(`${MAGPIE_SYNC_BRANCH}:${MAGPIE_CONFIG_PATH}`)!;
     const syncCfg = parseMagpieYaml(syncYaml);
     expect(syncCfg.sync.libraryEtag).toBe('"lib-v2"');
     expect(syncCfg.sync.skills).toEqual(["alpha", "beta"]);
     expect(syncCfg.gateway?.token).toBe("sk-magpie-key-sync");
 
     // 7. Merging Sync PR enqueues another refresh_snapshot to update Fly Sprite base checkpoint
-    github.files.set("main:.magpie.yaml", syncYaml);
+    github.files.set(`main:${MAGPIE_CONFIG_PATH}`, syncYaml);
     const syncMerge = await syncMgr.handlePullRequestClosed({
       installationId: 1,
       owner: "acme",

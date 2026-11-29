@@ -1,6 +1,7 @@
 import { MagpieRemoteClient } from "../shared/magpie-client.js";
 import {
   DEFAULT_SYNC_INTERVAL_MINUTES,
+  MAGPIE_CONFIG_PATH,
   type MagpieRepoConfig,
   parseMagpieYaml,
   resolveGatewayConfig,
@@ -47,7 +48,7 @@ function buildOnboardingPrBody(config: MagpieRepoConfig): string {
       : "_None currently shared_";
 
   return [
-    "Welcome to `pi-bot`! This Renovate-style onboarding PR initializes `.magpie.yaml` for this repository.",
+    `Welcome to \`pi-bot\`! This Renovate-style onboarding PR initializes \`${MAGPIE_CONFIG_PATH}\` for this repository.`,
     "",
     "### Configuration Summary",
     `- **Model**: \`${config.model}\``,
@@ -105,7 +106,7 @@ function buildSyncPrBody(
 }
 
 /**
- * Manages Renovate-style `.magpie.yaml` onboarding PRs, periodic Magpie Library/MCP drift
+ * Manages Renovate-style `.github/magpie.yaml` onboarding PRs, periodic Magpie Library/MCP drift
  * checks (`interval_minutes`, default 3), PR-merge base checkpoint refreshes, and
  * close/checkbox recheck opt-out handling.
  */
@@ -198,7 +199,7 @@ export class MagpieSyncManager {
 
   /**
    * Handle a push to a repository's default branch.
-   * If `.magpie.yaml` is missing and the repository is not ignored, open a
+   * If `.github/magpie.yaml` is missing and the repository is not ignored, open a
    * Renovate-style `Configure Magpie` onboarding PR.
    */
   async handleDefaultBranchPush(params: {
@@ -214,7 +215,7 @@ export class MagpieSyncManager {
       params.installationId,
       params.owner,
       params.repo,
-      ".magpie.yaml",
+      MAGPIE_CONFIG_PATH,
       params.defaultBranch,
     );
 
@@ -246,7 +247,7 @@ export class MagpieSyncManager {
       {
         baseBranch: params.defaultBranch,
         branchName: ONBOARDING_BRANCH,
-        filePath: ".magpie.yaml",
+        filePath: MAGPIE_CONFIG_PATH,
         content: yamlContent,
         commitMessage: "chore: configure Magpie for pi-bot",
         resetBranchToBase: true,
@@ -324,7 +325,7 @@ export class MagpieSyncManager {
         params.installationId,
         params.owner,
         params.repo,
-        ".magpie.yaml",
+        MAGPIE_CONFIG_PATH,
         params.defaultBranch,
       );
       if (rawConfig === null) {
@@ -455,7 +456,7 @@ export class MagpieSyncManager {
       record.installationId,
       record.owner,
       record.repo,
-      ".magpie.yaml",
+      MAGPIE_CONFIG_PATH,
       record.defaultBranch,
     );
 
@@ -535,7 +536,7 @@ export class MagpieSyncManager {
       {
         baseBranch: record.defaultBranch,
         branchName: MAGPIE_SYNC_BRANCH,
-        filePath: ".magpie.yaml",
+        filePath: MAGPIE_CONFIG_PATH,
         content: nextYaml,
         commitMessage: "chore: sync Magpie configuration",
         resetBranchToBase: true,

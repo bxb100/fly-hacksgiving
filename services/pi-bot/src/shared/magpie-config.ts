@@ -20,7 +20,7 @@ export interface MagpieSyncSection {
 }
 
 /**
- * Repository configuration stored in `.magpie.yaml`.
+ * Repository configuration stored in `.github/magpie.yaml`.
  * Managed via Renovate-style Onboarding and Sync PRs (never holds Fly Sprite checkpoint IDs).
  */
 export interface MagpieRepoConfig {
@@ -43,6 +43,9 @@ export interface ResolvedGatewayConfig {
 export const DEFAULT_SYNC_INTERVAL_MINUTES = 3;
 export const DEFAULT_MAGPIE_GATEWAY_URL = "http://magpie-gateway.flycast";
 
+/** Repository-relative path of the Magpie repository configuration file. */
+export const MAGPIE_CONFIG_PATH = ".github/magpie.yaml";
+
 const VALID_APIS = new Set<MagpieApiKind>([
   "anthropic-messages",
   "openai-completions",
@@ -54,24 +57,24 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Parse `.magpie.yaml` from a repository root.
+ * Parse `.github/magpie.yaml` from a repository.
  * Backward compatible with minimal `model: <name>`, while supporting `gateway` and `sync`.
  */
 export function parseMagpieYaml(raw: string): MagpieRepoConfig {
   const parsed: unknown = parseYaml(raw);
   if (!isPlainRecord(parsed)) {
-    throw new Error(".magpie.yaml must be a YAML mapping with a `model` field");
+    throw new Error(`${MAGPIE_CONFIG_PATH} must be a YAML mapping with a \`model\` field`);
   }
 
   const rawModel = parsed.model ?? parsed.model_name;
   if (typeof rawModel !== "string" || rawModel.trim().length === 0) {
-    throw new Error(".magpie.yaml must define a non-empty string `model` field");
+    throw new Error(`${MAGPIE_CONFIG_PATH} must define a non-empty string \`model\` field`);
   }
 
   let gateway: MagpieGatewaySection | undefined;
   if (parsed.gateway !== undefined) {
     if (!isPlainRecord(parsed.gateway)) {
-      throw new Error(".magpie.yaml `gateway` must be a mapping");
+      throw new Error(`${MAGPIE_CONFIG_PATH} \`gateway\` must be a mapping`);
     }
     const url =
       typeof parsed.gateway.url === "string" && parsed.gateway.url.trim().length > 0
@@ -88,7 +91,7 @@ export function parseMagpieYaml(raw: string): MagpieRepoConfig {
         !VALID_APIS.has(parsed.gateway.api.trim() as MagpieApiKind)
       ) {
         throw new Error(
-          `.magpie.yaml gateway.api must be one of: ${Array.from(VALID_APIS).join(", ")}`,
+          `${MAGPIE_CONFIG_PATH} gateway.api must be one of: ${Array.from(VALID_APIS).join(", ")}`,
         );
       }
       api = parsed.gateway.api.trim() as MagpieApiKind;
@@ -110,12 +113,12 @@ export function parseMagpieYaml(raw: string): MagpieRepoConfig {
 
   if (parsed.sync !== undefined) {
     if (!isPlainRecord(parsed.sync)) {
-      throw new Error(".magpie.yaml `sync` must be a mapping");
+      throw new Error(`${MAGPIE_CONFIG_PATH} \`sync\` must be a mapping`);
     }
     if (parsed.sync.interval_minutes !== undefined) {
       const val = parsed.sync.interval_minutes;
       if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) {
-        throw new Error(".magpie.yaml `sync.interval_minutes` must be a positive number");
+        throw new Error(`${MAGPIE_CONFIG_PATH} \`sync.interval_minutes\` must be a positive number`);
       }
       intervalMinutes = Math.round(val);
     }
@@ -154,7 +157,7 @@ export function parseMagpieYaml(raw: string): MagpieRepoConfig {
 }
 
 /**
- * Serialize `.magpie.yaml` deterministically for Onboarding and Sync PRs.
+ * Serialize `.github/magpie.yaml` deterministically for Onboarding and Sync PRs.
  */
 export function serializeMagpieYaml(config: MagpieRepoConfig): string {
   const doc: Record<string, unknown> = {};

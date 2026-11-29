@@ -19,6 +19,7 @@ import type {
   SpriteInstance,
 } from "../src/server/sprites.js";
 import { createWebhookServer } from "../src/server/webhook.js";
+import { MAGPIE_CONFIG_PATH } from "../src/shared/magpie-config.js";
 import type { RunnerTaskPayload, RunnerTaskResult } from "../src/shared/protocol.js";
 
 function buildRealSqliteBuffer(userVersion: number, marker: string, existingBuf?: Buffer): Buffer {
@@ -208,7 +209,7 @@ class FakeGitHubAppClient extends GitHubAppClient {
     filePath: string,
     ref?: string,
   ): Promise<string | null> {
-    if (filePath !== ".magpie.yaml") {
+    if (filePath !== MAGPIE_CONFIG_PATH) {
       this.manifestFetchCount += 1;
     }
     return this.fileContents.get(`${ref ?? "main"}:${filePath}`) ?? null;
@@ -297,8 +298,8 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
 
     const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
     const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
-    github.fileContents.set("main:.magpie.yaml", "model: claude-sonnet-4-6\n");
-    github.fileContents.set("feature:.magpie.yaml", "model: evil-override\n");
+    github.fileContents.set(`main:${MAGPIE_CONFIG_PATH}`, "model: claude-sonnet-4-6\n");
+    github.fileContents.set(`feature:${MAGPIE_CONFIG_PATH}`, "model: evil-override\n");
 
     const sprite = new FakeSprite("pi-acme-app-12345678");
     const sprites: SpriteBackend = {
@@ -479,7 +480,7 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     );
     expect(sprite.seenPayloads[1]?.allowedPublishBranch).toBe("pi-bot/issue-5");
 
-    // Fork PR mention: must read main:.magpie.yaml and disallow publishing
+    // Fork PR mention: must read main:.github/magpie.yaml and disallow publishing
     const forkPrComment = JSON.stringify({
       action: "created",
       installation: { id: 1 },
@@ -691,7 +692,7 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
 
     // Simulate job q2 already at attempt 1 (retry) and ensureSprite error redaction test separately
     const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
-    github.fileContents.set("main:.magpie.yaml", "model: claude-sonnet-4-6\n");
+    github.fileContents.set(`main:${MAGPIE_CONFIG_PATH}`, "model: claude-sonnet-4-6\n");
 
     const orchestrator = new JobOrchestrator({
       env,

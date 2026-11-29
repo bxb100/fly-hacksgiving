@@ -293,7 +293,7 @@ export function createWebhookServer(deps: {
         return;
       }
 
-      // 1. Default-branch push: trigger Renovate-style onboarding PR if `.magpie.yaml` is missing.
+      // 1. Default-branch push: trigger Renovate-style onboarding PR if `.github/magpie.yaml` is missing.
       if (eventName === "push" && payload.repository && payload.installation?.id) {
         const defaultBranch = payload.repository.default_branch ?? "main";
         if (payload.ref === `refs/heads/${defaultBranch}` && deps.magpieSync) {

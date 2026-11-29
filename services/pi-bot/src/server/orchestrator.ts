@@ -8,6 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { redactSensitiveText } from "../shared/http.js";
 import { MagpieRemoteClient } from "../shared/magpie-client.js";
 import {
+  MAGPIE_CONFIG_PATH,
   parseMagpieYaml,
   resolveGatewayConfig,
   resolveGatewayToken,
@@ -517,7 +518,7 @@ export class JobOrchestrator {
       p.installationId,
       p.owner,
       p.repo,
-      ".magpie.yaml",
+      MAGPIE_CONFIG_PATH,
       p.defaultBranch,
     );
     if (magpieRaw === null) {
@@ -630,14 +631,14 @@ export class JobOrchestrator {
         allowedPublishBranch = issueBranch;
       }
 
-      // Security: always read .magpie.yaml from the base/default branch on fork PRs.
+      // Security: always read .github/magpie.yaml from the base/default branch on fork PRs.
       const configRef = isForkPr ? defaultBranch : targetBranch;
       const magpieRaw =
         (await this.deps.github.getFileContent(
           p.installationId,
           p.owner,
           p.repo,
-          ".magpie.yaml",
+          MAGPIE_CONFIG_PATH,
           configRef,
         )) ??
         (configRef !== defaultBranch
@@ -645,14 +646,14 @@ export class JobOrchestrator {
               p.installationId,
               p.owner,
               p.repo,
-              ".magpie.yaml",
+              MAGPIE_CONFIG_PATH,
               defaultBranch,
             )
           : null);
 
       if (magpieRaw === null) {
         throw new Error(
-          "Repository is missing `.magpie.yaml` (merge the Configure Magpie onboarding PR first).",
+          `Repository is missing \`${MAGPIE_CONFIG_PATH}\` (merge the Configure Magpie onboarding PR first).`,
         );
       }
 
@@ -666,7 +667,7 @@ export class JobOrchestrator {
       });
       if (!gatewayToken) {
         throw new Error(
-          "Missing gateway token: configure `gateway.token` in `.magpie.yaml` or `MAGPIE_GATEWAY_KEY` on pi-bot.",
+          `Missing gateway token: configure \`gateway.token\` in \`${MAGPIE_CONFIG_PATH}\` or \`MAGPIE_GATEWAY_KEY\` on pi-bot.`,
         );
       }
 

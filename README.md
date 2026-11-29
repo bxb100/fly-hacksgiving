@@ -53,11 +53,11 @@ sequenceDiagram
   Bot->>GH: reply comment + reaction
 ```
 
-### 2. Renovate-Style `.magpie.yaml` Onboarding, Drift Sync & Snapshot Refresh
+### 2. Renovate-Style `.github/magpie.yaml` Onboarding, Drift Sync & Snapshot Refresh
 
 ```mermaid
 flowchart TD
-  Push["push to default branch"] --> HasConfig{".magpie.yaml?"}
+  Push["push to default branch"] --> HasConfig{".github/magpie.yaml?"}
   HasConfig -- "yes" --> Poll["periodic drift check<br/>library ETag + MCP hash"]
   HasConfig -- "no" --> Ignored{"repo ignored?"}
   Ignored -- "yes" --> Wait["wait for recheck"]
