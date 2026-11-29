@@ -30,7 +30,12 @@ import {
   type RepoSpriteRecord,
 } from "./db.js";
 import type { BotEnv } from "./env.js";
-import { GitHubAppClient } from "./github-app.js";
+import {
+  GitHubAppClient,
+  type GitHubReaction,
+  type GitHubReactionTarget,
+  reactionTargetOf,
+} from "./github-app.js";
 import {
   installSpriteToolkit,
   type SpriteBackend,
@@ -79,16 +84,6 @@ function formatBotComment(result: RunnerTaskResult, deliveryId: string): string 
     lines.push(details.join(" | "));
   }
   return lines.join("\n");
-}
-
-function reactionTargetOf(payload: MentionJobPayload) {
-  if (payload.triggerItemType === "issue_comment" && payload.triggerCommentId !== undefined) {
-    return { kind: "issue_comment" as const, commentId: payload.triggerCommentId };
-  }
-  if (payload.triggerItemType === "pr_review_comment" && payload.triggerCommentId !== undefined) {
-    return { kind: "pr_review_comment" as const, commentId: payload.triggerCommentId };
-  }
-  return { kind: "issue" as const, issueNumber: payload.issueNumber };
 }
 
 async function writeFileAtomic(targetPath: string, data: Buffer): Promise<void> {
@@ -217,6 +212,22 @@ export class JobOrchestrator {
     });
   }
 
+  private async updateReaction(
+    p: MentionJobPayload,
+    target: GitHubReactionTarget,
+    eyesId: number | undefined,
+    nextReaction: Exclude<GitHubReaction, "eyes">,
+  ): Promise<void> {
+    if (eyesId !== undefined) {
+      await this.deps.github
+        .deleteReaction(p.installationId, p.owner, p.repo, target, eyesId)
+        .catch(() => undefined);
+    }
+    await this.deps.github
+      .addReaction(p.installationId, p.owner, p.repo, target, nextReaction)
+      .catch(() => undefined);
+  }
+
   private async computeRunnerHash(): Promise<string> {
     const runnerBytes = await fs.readFile(this.deps.env.runnerBundlePath);
     return createHash("sha256").update(runnerBytes).digest("hex").slice(0, 24);
@@ -326,7 +337,7 @@ export class JobOrchestrator {
     );
 
     const matExec = await sprite.exec(
-      'bash -lc \'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:$PATH"; node /opt/pi-bot/runner.mjs materialize /var/lib/pi-bot/materialize.json /var/lib/pi-bot/materialize-out.json\'',
+      'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:$PATH"; node /opt/pi-bot/runner.mjs materialize /var/lib/pi-bot/materialize.json /var/lib/pi-bot/materialize-out.json',
       { timeoutMs: 10 * 60_000 },
     );
     if (matExec.exitCode !== 0) {
@@ -352,7 +363,7 @@ export class JobOrchestrator {
     );
 
     const rpExec = await sprite.exec(
-      'bash -lc \'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:$PATH"; node /opt/pi-bot/runner.mjs bootstrap-railpack /var/lib/pi-bot/bootstrap.json /var/lib/pi-bot/bootstrap-out.json\'',
+      'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:$PATH"; node /opt/pi-bot/runner.mjs bootstrap-railpack /var/lib/pi-bot/bootstrap.json /var/lib/pi-bot/bootstrap-out.json',
       { timeoutMs: 15 * 60_000 },
     );
     if (rpExec.exitCode !== 0) {
@@ -574,9 +585,11 @@ export class JobOrchestrator {
     controller: AbortController,
   ): Promise<void> {
     const target = reactionTargetOf(p);
-    const eyesId = await this.deps.github
-      .addReaction(p.installationId, p.owner, p.repo, target, "eyes")
-      .catch(() => undefined);
+    const eyesId =
+      p.eyesReactionId ??
+      (await this.deps.github
+        .addReaction(p.installationId, p.owner, p.repo, target, "eyes")
+        .catch(() => undefined));
 
     try {
       const defaultBranch = await this.deps.github.getRepositoryDefaultBranch(
@@ -857,14 +870,10 @@ export class JobOrchestrator {
         formatBotComment(taskResult, p.deliveryId),
       );
 
-      if (eyesId !== undefined) {
-        await this.deps.github.deleteReaction(p.installationId, p.owner, p.repo, target, eyesId);
-      }
-      await this.deps.github.addReaction(
-        p.installationId,
-        p.owner,
-        p.repo,
+      await this.updateReaction(
+        p,
         target,
+        eyesId,
         taskResult.success ? "rocket" : "confused",
       );
 
@@ -917,16 +926,7 @@ export class JobOrchestrator {
         )
         .catch(() => undefined);
 
-      if (eyesId !== undefined) {
-        await this.deps.github.deleteReaction(p.installationId, p.owner, p.repo, target, eyesId);
-      }
-      await this.deps.github.addReaction(
-        p.installationId,
-        p.owner,
-        p.repo,
-        target,
-        "confused",
-      );
+      await this.updateReaction(p, target, eyesId, "confused");
     }
   }
 

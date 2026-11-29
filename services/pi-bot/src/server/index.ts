@@ -37,7 +37,7 @@ async function main(): Promise<void> {
   orchestrator.kick();
   magpieSync.startScheduler();
 
-  const server = createWebhookServer({ env, db, orchestrator, magpieSync });
+  const server = createWebhookServer({ env, db, github, orchestrator, magpieSync });
   server.listen(env.port, "::", () => {
     console.log(
       `[pi-bot] Listening on [::]:${env.port} (trigger=${env.botTrigger}, gateway=${env.magpieGatewayUrl})`,

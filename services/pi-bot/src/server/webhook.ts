@@ -3,7 +3,11 @@ import http from "node:http";
 import { extractMentionPrompt, isAuthorizedAuthor } from "../shared/triggers.js";
 import type { ControlDb, MentionJobPayload } from "./db.js";
 import type { BotEnv } from "./env.js";
-import { verifyWebhookSignature } from "./github-app.js";
+import {
+  type GitHubAppClient,
+  reactionTargetOf,
+  verifyWebhookSignature,
+} from "./github-app.js";
 import { type MagpieSyncManager, RECHECK_MARKER } from "./magpie-sync.js";
 import type { JobOrchestrator } from "./orchestrator.js";
 
@@ -304,6 +308,7 @@ export function createWebhookServer(deps: {
   readonly env: BotEnv;
   readonly db: ControlDb;
   readonly orchestrator: JobOrchestrator;
+  readonly github?: Pick<GitHubAppClient, "addReaction" | "deleteReaction">;
   readonly magpieSync?: MagpieSyncManager;
   readonly log?: (message: string) => void;
 }): http.Server {
@@ -467,13 +472,53 @@ export function createWebhookServer(deps: {
         return;
       }
 
-      const enqueued = deps.db.enqueueJob(job);
+      if (deps.db.hasJobByDeliveryId(job.deliveryId)) {
+        log(
+          `[pi-bot] webhook accepted: event=${eventName}${actionLabel} delivery=${deliveryId} target=${targetLabel} actor=${job.actor} enqueued=false jobId=none`,
+        );
+        writeJson(res, 202, { accepted: true, enqueued: false });
+        return;
+      }
+
+      const eyesReactionId = deps.github
+        ? await deps.github
+            .addReaction(job.installationId, job.owner, job.repo, reactionTargetOf(job), "eyes")
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              log(
+                `[pi-bot] webhook reaction warning: event=${eventName}${actionLabel} delivery=${deliveryId} target=${targetLabel} error=${msg}`,
+              );
+              return undefined;
+            })
+        : undefined;
+
+      const jobToEnqueue: MentionJobPayload =
+        eyesReactionId !== undefined ? { ...job, eyesReactionId } : job;
+
+      const enqueued = deps.db.enqueueJob(jobToEnqueue);
       if (enqueued.enqueued) {
-        deps.db.supersedeQueuedForIssue(job.repoFullName, job.issueNumber, job.deliveryId);
+        const superseded = deps.db.supersedeQueuedForIssue(
+          job.repoFullName,
+          job.issueNumber,
+          job.deliveryId,
+        );
+        for (const oldJob of superseded) {
+          if (oldJob.eyesReactionId !== undefined) {
+            void deps.github
+              ?.deleteReaction(
+                oldJob.installationId,
+                oldJob.owner,
+                oldJob.repo,
+                reactionTargetOf(oldJob),
+                oldJob.eyesReactionId,
+              )
+              .catch(() => undefined);
+          }
+        }
         deps.orchestrator.kick();
       }
       log(
-        `[pi-bot] webhook accepted: event=${eventName}${actionLabel} delivery=${deliveryId} target=${targetLabel} actor=${job.actor} enqueued=${enqueued.enqueued} jobId=${enqueued.id ?? "none"}`,
+        `[pi-bot] webhook accepted: event=${eventName}${actionLabel} delivery=${deliveryId} target=${targetLabel} actor=${job.actor} enqueued=${enqueued.enqueued} jobId=${enqueued.id ?? "none"} eyesReactionId=${eyesReactionId ?? "none"}`,
       );
       writeJson(res, 202, { accepted: true, enqueued: enqueued.enqueued, jobId: enqueued.id });
       return;

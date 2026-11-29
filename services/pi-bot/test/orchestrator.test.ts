@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import { ControlDb } from "../src/server/db.js";
 import type { BotEnv } from "../src/server/env.js";
-import { GitHubAppClient } from "../src/server/github-app.js";
+import { GitHubAppClient, type GitHubReaction, type GitHubReactionTarget } from "../src/server/github-app.js";
 import { MagpieSyncManager } from "../src/server/magpie-sync.js";
 import { JobOrchestrator } from "../src/server/orchestrator.js";
 import type {
@@ -170,10 +170,12 @@ class FakeSprite implements SpriteInstance {
 
 class FakeGitHubAppClient extends GitHubAppClient {
   readonly comments: Array<{ issueNumber: number; body: string }> = [];
-  readonly reactions: Array<{ reaction: string }> = [];
+  readonly reactions: Array<{ target: GitHubReactionTarget; reaction: GitHubReaction; id: number }> = [];
+  readonly deletedReactions: Array<{ target: GitHubReactionTarget; reactionId: number }> = [];
   readonly fileContents = new Map<string, string>();
   readonly branches = new Map<string, { sha: string; protected: boolean }>();
   manifestFetchCount = 0;
+  failNextReaction = false;
   prMetadata = {
     number: 12,
     title: "Fork PR",
@@ -238,17 +240,27 @@ class FakeGitHubAppClient extends GitHubAppClient {
     _installationId: number,
     _owner: string,
     _repo: string,
-    _target:
-      | { kind: "issue"; issueNumber: number }
-      | { kind: "issue_comment"; commentId: number }
-      | { kind: "pr_review_comment"; commentId: number },
-    reaction: "eyes" | "rocket" | "confused",
+    target: GitHubReactionTarget,
+    reaction: GitHubReaction,
   ): Promise<number> {
-    this.reactions.push({ reaction });
-    return this.reactions.length;
+    if (this.failNextReaction) {
+      this.failNextReaction = false;
+      throw new Error("Simulated reaction API failure");
+    }
+    const id = this.reactions.length + 1;
+    this.reactions.push({ target, reaction, id });
+    return id;
   }
 
-  override async deleteReaction(): Promise<void> {}
+  override async deleteReaction(
+    _installationId: number,
+    _owner: string,
+    _repo: string,
+    target: GitHubReactionTarget,
+    reactionId: number,
+  ): Promise<void> {
+    this.deletedReactions.push({ target, reactionId });
+  }
 }
 
 function makeEnv(tmpDir: string, runnerPath: string, pem: string, overrides: Partial<BotEnv> = {}): BotEnv {
@@ -360,7 +372,7 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       log: () => {},
     });
 
-    const server = createWebhookServer({ env, db, orchestrator, magpieSync, log: () => {} });
+    const server = createWebhookServer({ env, db, orchestrator, github, magpieSync, log: () => {} });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
     const addr = server.address();
     if (!addr || typeof addr === "string") throw new Error("Failed to bind server");
@@ -435,6 +447,9 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     });
     expect(github.comments[0]?.body).toContain("Answered turn 1 using claude-sonnet-4-6");
     expect(github.reactions.map((r) => r.reaction)).toEqual(["eyes", "rocket"]);
+    expect(github.deletedReactions).toEqual([
+      { target: { kind: "issue_comment", commentId: 101 }, reactionId: 1 },
+    ]);
 
     const runTaskCall = sprite.commands.find((c) => c.kind === "execFile");
     expect(runTaskCall?.env?.MAGPIE_GATEWAY_KEY).toBe("sk-magpie-key-secret");
@@ -918,6 +933,155 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     );
     expect(logs.join("\n")).not.toContain("secret-body-should-not-log");
     expect(logs.join("\n")).not.toContain(env.githubWebhookSecret);
+
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("adds eyes reaction immediately on webhook trigger, deduplicates redeliveries, cleans up superseded reactions, and falls back on reaction error", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-whreact-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const env = makeEnv(tmpDir, runnerPath, pem);
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    let kicks = 0;
+
+    const server = createWebhookServer({
+      env,
+      db,
+      github,
+      orchestrator: {
+        kick: () => {
+          kicks += 1;
+        },
+      } as unknown as JobOrchestrator,
+      log: () => {},
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Failed to bind server");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const sign = (payloadStr: string) =>
+      `sha256=${createHmac("sha256", env.githubWebhookSecret).update(payloadStr).digest("hex")}`;
+
+    const baseRepo = {
+      name: "app",
+      full_name: "acme/app",
+      default_branch: "main",
+      owner: { login: "acme" },
+    };
+
+    // 1. Trigger immediately adds eyes before orchestrator runs and persists eyesReactionId
+    const body1 = JSON.stringify({
+      action: "created",
+      installation: { id: 1 },
+      repository: baseRepo,
+      issue: { number: 8, title: "Issue", body: "", user: { login: "alice", type: "User" } },
+      comment: {
+        id: 301,
+        body: "/pi first",
+        user: { login: "alice", type: "User" },
+        author_association: "OWNER",
+      },
+    });
+    const res1 = await fetch(`${baseUrl}/webhook`, {
+      method: "POST",
+      headers: {
+        "X-GitHub-Event": "issue_comment",
+        "X-GitHub-Delivery": "del-r1",
+        "X-Hub-Signature-256": sign(body1),
+      },
+      body: body1,
+    });
+    expect(res1.status).toBe(202);
+    const json1 = (await res1.json()) as { enqueued: boolean; jobId: number };
+    expect(json1.enqueued).toBe(true);
+    expect(kicks).toBe(1);
+    expect(github.reactions).toEqual([
+      { target: { kind: "issue_comment", commentId: 301 }, reaction: "eyes", id: 1 },
+    ]);
+    const savedJob1 = db.getJob(json1.jobId);
+    expect(savedJob1?.payload.kind === "mention" ? savedJob1.payload.eyesReactionId : undefined).toBe(1);
+
+    // 2. Redelivery with same deliveryId does not add duplicate eyes
+    const dupRes = await fetch(`${baseUrl}/webhook`, {
+      method: "POST",
+      headers: {
+        "X-GitHub-Event": "issue_comment",
+        "X-GitHub-Delivery": "del-r1",
+        "X-Hub-Signature-256": sign(body1),
+      },
+      body: body1,
+    });
+    expect(dupRes.status).toBe(202);
+    expect(await dupRes.json()).toMatchObject({ accepted: true, enqueued: false });
+    expect(github.reactions).toHaveLength(1);
+
+    // 3. Second /pi comment supersedes first queued job and cleans up its eyes reaction
+    const body2 = JSON.stringify({
+      action: "created",
+      installation: { id: 1 },
+      repository: baseRepo,
+      issue: { number: 8, title: "Issue", body: "", user: { login: "alice", type: "User" } },
+      comment: {
+        id: 302,
+        body: "/pi second",
+        user: { login: "alice", type: "User" },
+        author_association: "OWNER",
+      },
+    });
+    const res2 = await fetch(`${baseUrl}/webhook`, {
+      method: "POST",
+      headers: {
+        "X-GitHub-Event": "issue_comment",
+        "X-GitHub-Delivery": "del-r2",
+        "X-Hub-Signature-256": sign(body2),
+      },
+      body: body2,
+    });
+    expect(res2.status).toBe(202);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(db.getJob(json1.jobId)?.phase).toBe("superseded");
+    expect(github.reactions).toHaveLength(2);
+    expect(github.deletedReactions).toEqual([
+      { target: { kind: "issue_comment", commentId: 301 }, reactionId: 1 },
+    ]);
+
+    // 4. Reaction API failure still enqueues job with undefined eyesReactionId
+    github.failNextReaction = true;
+    const body3 = JSON.stringify({
+      action: "created",
+      installation: { id: 1 },
+      repository: baseRepo,
+      issue: { number: 9, title: "Issue 9", body: "", user: { login: "alice", type: "User" } },
+      comment: {
+        id: 303,
+        body: "/pi fallback",
+        user: { login: "alice", type: "User" },
+        author_association: "OWNER",
+      },
+    });
+    const res3 = await fetch(`${baseUrl}/webhook`, {
+      method: "POST",
+      headers: {
+        "X-GitHub-Event": "issue_comment",
+        "X-GitHub-Delivery": "del-r3",
+        "X-Hub-Signature-256": sign(body3),
+      },
+      body: body3,
+    });
+    expect(res3.status).toBe(202);
+    const json3 = (await res3.json()) as { enqueued: boolean; jobId: number };
+    expect(json3.enqueued).toBe(true);
+    const savedJob3 = db.getJob(json3.jobId);
+    expect(savedJob3?.payload.kind === "mention" ? savedJob3.payload.eyesReactionId : undefined).toBeUndefined();
 
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();

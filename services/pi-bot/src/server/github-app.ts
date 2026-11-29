@@ -22,6 +22,25 @@ export interface PullRequestMetadata {
 
 export type GitHubReaction = "eyes" | "rocket" | "confused";
 
+export type GitHubReactionTarget =
+  | { readonly kind: "issue"; readonly issueNumber: number }
+  | { readonly kind: "issue_comment"; readonly commentId: number }
+  | { readonly kind: "pr_review_comment"; readonly commentId: number };
+
+export function reactionTargetOf(payload: {
+  readonly triggerItemType: "issue" | "issue_comment" | "pr_review_comment";
+  readonly triggerCommentId?: number;
+  readonly issueNumber: number;
+}): GitHubReactionTarget {
+  if (payload.triggerItemType === "issue_comment" && payload.triggerCommentId !== undefined) {
+    return { kind: "issue_comment", commentId: payload.triggerCommentId };
+  }
+  if (payload.triggerItemType === "pr_review_comment" && payload.triggerCommentId !== undefined) {
+    return { kind: "pr_review_comment", commentId: payload.triggerCommentId };
+  }
+  return { kind: "issue", issueNumber: payload.issueNumber };
+}
+
 function base64UrlEncode(input: string | Buffer): string {
   return Buffer.from(input)
     .toString("base64")
@@ -494,10 +513,7 @@ export class GitHubAppClient {
     installationId: number,
     owner: string,
     repo: string,
-    target:
-      | { kind: "issue"; issueNumber: number }
-      | { kind: "issue_comment"; commentId: number }
-      | { kind: "pr_review_comment"; commentId: number },
+    target: GitHubReactionTarget,
     reaction: GitHubReaction,
   ): Promise<number | undefined> {
     const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
@@ -523,10 +539,7 @@ export class GitHubAppClient {
     installationId: number,
     owner: string,
     repo: string,
-    target:
-      | { kind: "issue"; issueNumber: number }
-      | { kind: "issue_comment"; commentId: number }
-      | { kind: "pr_review_comment"; commentId: number },
+    target: GitHubReactionTarget,
     reactionId: number,
   ): Promise<void> {
     const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;

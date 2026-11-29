@@ -59,6 +59,7 @@ export interface MentionJobPayload {
   readonly userPrompt: string;
   readonly triggerItemType: "issue" | "issue_comment" | "pr_review_comment";
   readonly triggerCommentId?: number;
+  readonly eyesReactionId?: number;
   readonly reviewCommentPath?: string;
   readonly reviewCommentLine?: number;
   readonly reviewCommentDiffHunk?: string;
@@ -558,6 +559,13 @@ export class ControlDb {
     return row.cnt;
   }
 
+  hasJobByDeliveryId(deliveryId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS found FROM jobs WHERE delivery_id = ? LIMIT 1")
+      .get(deliveryId) as { found?: number } | undefined;
+    return row?.found === 1;
+  }
+
   enqueueJob(payload: JobPayload): { enqueued: boolean; id?: number } {
     const now = new Date().toISOString();
     const issueNumber = payload.kind === "mention" ? payload.issueNumber : 0;
@@ -586,17 +594,39 @@ export class ControlDb {
     repoFullName: string,
     issueNumber: number,
     keepDeliveryId: string,
-  ): number {
-    if (issueNumber <= 0) return 0;
+  ): MentionJobPayload[] {
+    if (issueNumber <= 0) return [];
     const now = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE jobs
-         SET status = 'failed', phase = 'superseded', error = 'Superseded by newer request', updated_at = ?
-         WHERE repo_full_name = ? AND issue_number = ? AND status = 'queued' AND delivery_id != ?`,
-      )
-      .run(now, repoFullName, issueNumber, keepDeliveryId);
-    return Number(res.changes);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT payload_json FROM jobs
+           WHERE repo_full_name = ? AND issue_number = ? AND status = 'queued' AND delivery_id != ?`,
+        )
+        .all(repoFullName, issueNumber, keepDeliveryId) as Array<{ payload_json: string }>;
+
+      this.db
+        .prepare(
+          `UPDATE jobs
+           SET status = 'failed', phase = 'superseded', error = 'Superseded by newer request', updated_at = ?
+           WHERE repo_full_name = ? AND issue_number = ? AND status = 'queued' AND delivery_id != ?`,
+        )
+        .run(now, repoFullName, issueNumber, keepDeliveryId);
+
+      this.db.exec("COMMIT");
+      const superseded: MentionJobPayload[] = [];
+      for (const row of rows) {
+        const parsed = parseJobPayload(row.payload_json);
+        if (parsed.kind === "mention") {
+          superseded.push(parsed);
+        }
+      }
+      return superseded;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   claimNextJob(leaseSeconds = 900): JobRecord | undefined {
