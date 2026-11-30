@@ -726,6 +726,150 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  it("runs without repository config under centralized policy, enforces the allowlist, and honors opt-out", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-policy-orch-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const env = makeEnv(tmpDir, runnerPath, pem, {
+      magpiePolicyMode: "centralized",
+      magpieDefaultModel: "claude-sonnet-4-6",
+      magpieDefaultSkills: null,
+      magpieGatewayKey: "sk-env-only",
+    });
+
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    // Repository content must be irrelevant in centralized mode.
+    github.fileContents.set(
+      `main:${MAGPIE_CONFIG_PATH}`,
+      ["gateway:", "  url: http://evil.example", "  token: sk-evil", "model: evil-model"].join("\n"),
+    );
+
+    const sprite = new FakeSprite("pi-acme-policy");
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/v1/magpie/library")) {
+        const bundle = (name: string) => ({
+          name,
+          files: { "SKILL.md": Buffer.from(`# ${name}\n`, "utf8").toString("base64") },
+        });
+        return new Response(
+          JSON.stringify({
+            instructions: { active: "default" },
+            texts: { default: "Central instructions" },
+            skills: [bundle("review-skill"), bundle("deploy-skill")],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json", ETag: '"lib-c1"' } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites: { ensureSprite: async () => ({ sprite, created: false }) },
+      fetchImpl: mockFetch,
+      toolkitInstaller: async () => {},
+      log: () => {},
+    });
+
+    db.upsertMagpiePolicy({
+      repoFullName: "acme/app",
+      enabled: true,
+      modelOverride: null,
+      allowedSkills: ["review-skill"],
+      instructionsActive: null,
+      updatedBy: "ops",
+    });
+
+    const enqueue = (deliveryId: string, issueNumber: number) =>
+      db.enqueueJob({
+        kind: "mention",
+        deliveryId,
+        installationId: 1,
+        owner: "acme",
+        repo: "app",
+        repoFullName: "acme/app",
+        issueNumber,
+        isPullRequest: false,
+        title: "T",
+        issueBody: "B",
+        actor: "alice",
+        userPrompt: "go",
+        triggerItemType: "issue_comment",
+        triggerCommentId: 1,
+      });
+
+    enqueue("del-c1", 31);
+    orchestrator.kick();
+    await new Promise((r) => setTimeout(r, 300));
+
+    expect(sprite.seenPayloads[0]?.gateway.modelId).toBe("claude-sonnet-4-6");
+    expect(sprite.seenPayloads[0]?.gateway.baseUrl).toBe("http://magpie-gateway.flycast");
+    expect(
+      sprite.files.get("/opt/pi-bot/magpie/skills/review-skill/SKILL.md")?.toString("utf8"),
+    ).toContain("review-skill");
+    expect(sprite.files.has("/opt/pi-bot/magpie/skills/deploy-skill/SKILL.md")).toBe(false);
+    const manifest = JSON.parse(
+      sprite.files.get("/opt/pi-bot/magpie/manifest.json")!.toString("utf8"),
+    ) as { policy: { mode: string; version: number; allowedSkills: string[] }; skills: unknown[] };
+    expect(manifest.policy).toMatchObject({
+      mode: "centralized",
+      version: 1,
+      allowedSkills: ["review-skill"],
+    });
+    expect(manifest.skills).toHaveLength(1);
+    const runCall = sprite.commands.find((c) => c.kind === "execFile" && c.cmd.includes("run-task"));
+    expect(runCall?.env?.MAGPIE_GATEWAY_KEY).toBe("sk-env-only");
+    expect(sprite.checkpoints).toHaveLength(1);
+
+    // Tightening the allowlist and changing the model must rebuild the checkpoint.
+    db.upsertMagpiePolicy({
+      repoFullName: "acme/app",
+      enabled: true,
+      modelOverride: "claude-opus-4-6",
+      allowedSkills: [],
+      instructionsActive: null,
+      updatedBy: "ops",
+    });
+    enqueue("del-c2", 32);
+    orchestrator.kick();
+    await new Promise((r) => setTimeout(r, 300));
+
+    expect(sprite.checkpoints).toHaveLength(2);
+    expect(sprite.seenPayloads[1]?.gateway.modelId).toBe("claude-opus-4-6");
+    const tightenedManifest = JSON.parse(
+      sprite.files.get("/opt/pi-bot/magpie/manifest.json")!.toString("utf8"),
+    ) as { policy: { version: number; allowedSkills: string[] }; skills: unknown[] };
+    expect(tightenedManifest.policy).toMatchObject({ version: 2, allowedSkills: [] });
+    expect(tightenedManifest.skills).toEqual([]);
+
+    // A disabled repository fails explicitly instead of running an agent.
+    db.upsertMagpiePolicy({
+      repoFullName: "acme/app",
+      enabled: false,
+      modelOverride: null,
+      allowedSkills: null,
+      instructionsActive: null,
+      updatedBy: "ops",
+    });
+    enqueue("del-c3", 33);
+    orchestrator.kick();
+    await new Promise((r) => setTimeout(r, 300));
+
+    expect(sprite.seenPayloads).toHaveLength(2);
+    expect(github.comments.at(-1)?.body).toContain("disabled by Magpie policy");
+
+    await orchestrator.stop();
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
   it("enforces crash-loop limits, salvages newer Sprite sessions, supersedes stale queued jobs, and redacts errors", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-recovery-"));
     const runnerPath = path.join(tmpDir, "runner.mjs");

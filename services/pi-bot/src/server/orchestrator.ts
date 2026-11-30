@@ -886,8 +886,7 @@ export class JobOrchestrator {
     }
 
     const skillMetas: Array<{ name: string; note?: string; path: string }> = [];
-    for (const skill of selection.skills) {    const skillMetas: Array<{ name: string; note?: string; path: string }> = [];
-    for (const skill of snap.skills) {
+    for (const skill of selection.skills) {
       const safeName = skill.name.replace(/[^a-zA-Z0-9._-]/g, "_");
       const skillDir = `${magpieRoot}/skills/${safeName}`;
       await sprite.mkdir(skillDir);
@@ -913,7 +912,6 @@ export class JobOrchestrator {
     });
 
     return snap.etag;
-  }    return snap.etag;
   }
 
   private async rebuildBaseSnapshot(
