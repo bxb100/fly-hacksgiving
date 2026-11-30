@@ -148,7 +148,9 @@ Create a GitHub App with:
 
 ### Operational Tuning Variables
 
-- `MAGPIE_DEFAULT_MODEL`: default model written into Onboarding PRs (falls back to `GET /v1/magpie/agent-models` / `GET /v1/models`, then `claude-sonnet-4-6`).
+- `MAGPIE_DEFAULT_MODEL`: default model written into Onboarding PRs (falls back to `GET /v1/magpie/agent-models` / `GET /v1/models`, then `claude-sonnet-4-6`). In centralized policy mode it is also the global fallback model.
+- `MAGPIE_POLICY_MODE` (default `legacy`): `legacy` keeps PR-gated `.github/magpie.yaml`; `centralized` resolves enrollment, model, and skill allowlists from the control-plane database and ignores repository `gateway`, `token`, and `model` values.
+- `MAGPIE_DEFAULT_SKILLS`: default skill allowlist for centralized mode. Unset or `*` allows every library skill; a comma-separated list is an explicit allowlist enforced before files reach a Sprite.
 - `MAGPIE_AGENT_ID` (default `pi`): agent ID queried from `/v1/magpie/agent-models`.
 - `BOT_ONBOARDING_INCLUDE_TOKEN` (default `true`): include `gateway.token` in generated Onboarding PR `.github/magpie.yaml`.
 - `PI_BOT_SYNC_TICK_SECONDS` (default `30`): scheduler tick interval for scanning due repositories.
@@ -170,6 +172,34 @@ Create a GitHub App with:
 - `PI_BOT_CALLBACK_URL` (optional, auto-derived as `https://${FLY_APP_NAME}.fly.dev` on Fly.io): public base URL posted to by Sprite runners (`POST /internal/task-complete`) to wake an auto-stopped `pi-bot` Machine when a detached session finishes, and (`POST /internal/refresh-github-token`) to refresh an expiring scoped GitHub token mid-task.
 - `PI_BOT_EXEC_MODE` (default `async` when `PI_BOT_CALLBACK_URL` or `FLY_APP_NAME` is set, otherwise `sync`): Sprite dispatch mode (`async` uses detachable Sprite sessions so `auto_stop_machines = "stop"` never aborts active tasks; `sync` holds the exec connection open).
 - `PI_BOT_RECONCILE_INTERVAL_SECONDS` (default `60`): reconciliation interval for checking active/exited detached Sprite sessions and recovering missed callbacks.
+
+### Centralized Magpie Policy (Phase 1)
+
+With `MAGPIE_POLICY_MODE=centralized`, a repository no longer needs a committed `.github/magpie.yaml`. Effective configuration comes from the control-plane SQLite database:
+
+- Repositories without a policy record inherit `MAGPIE_DEFAULT_MODEL` and `MAGPIE_DEFAULT_SKILLS`.
+- Repository records override enrollment, model, instruction set, and skill allowlist.
+- Gateway URL, API kind, and credentials always come from bot environment settings; repository-supplied values are ignored, including on fork PRs.
+- Disabling a repository makes task startup fail with an explicit policy error instead of running an agent.
+- Any policy change bumps a version and changes a fingerprint, which rebuilds the Sprite base checkpoint before the next task.
+
+Manage policy on the control-plane Machine (the CLI never touches the job queue):
+
+```sh
+# inspect
+npm run policy -- list
+npm run policy -- show acme/app
+npm run policy -- audit acme/app
+
+# enroll with a fixed model and skill allowlist
+npm run policy -- set acme/app --enable --model claude-sonnet-4-6 \
+  --skills review-skill,fly-deploy --actor alice
+
+# opt a repository out without deleting its record
+npm run policy -- set acme/app --disable --actor alice
+```
+
+`--skills "*"` allows every library skill and `--skills none` denies all of them. Every write requires `--actor` (or `PI_BOT_POLICY_ACTOR`) and is appended to `magpie_policy_audit`.
 
 ## 6. OpenTofu Provisioning & Deployment
 

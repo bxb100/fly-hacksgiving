@@ -17,7 +17,6 @@ import {
   parseMagpieYaml,
   resolveGatewayConfig,
   resolveGatewayToken,
-  type MagpieRepoConfig,
   type ResolvedGatewayConfig,
 } from "../shared/magpie-config.js";
 import { buildAgentPrompt, buildSteerPrompt } from "../shared/prompts.js";
