@@ -106,6 +106,47 @@ describe("pi-durable agent runner with magpie-gateway", () => {
           .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
           .join("\n");
 
+        if (!hasToolResult && lastMsg?.role === "user" && String(lastMsg.content).includes("steer probe")) {
+          const steerReadyCmd = "printf 'STEER_READY' && sleep 0.25";
+          sendSse(res, [
+            {
+              id: "chatcmpl-steer-1",
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: body.model,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_steer_probe",
+                        type: "function",
+                        function: {
+                          name: "bash",
+                          arguments: JSON.stringify({ command: steerReadyCmd }),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            },
+            {
+              id: "chatcmpl-steer-1",
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: body.model,
+              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+              usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+            },
+          ]);
+          return;
+        }
+
         if (!hasToolResult && lastMsg?.role === "user" && String(lastMsg.content).includes("call mcp echo")) {
           sendSse(res, [
             {
@@ -443,6 +484,51 @@ describe("pi-durable agent runner with magpie-gateway", () => {
       .join("\n");
     expect(lastReqSystem).toContain("Always run tests.");
     expect(lastReqSystem).not.toContain("EVIL PR OVERRIDE");
+
+    // Verify in-flight steering via steerInboxDir injects steered input into the same pi-durable run
+    const steerInboxDir = path.join(tmpDir, "steer");
+    await fs.mkdir(steerInboxDir, { recursive: true });
+    const reqCountBeforeSteer = seenRequests.length;
+    const steerRunPromise = executeAgentTask(
+      {
+        ...basePayload,
+        deliveryId: "del-agent-steer-base",
+        requestId: "req-steer-base",
+        prompt: "Please run steer probe",
+        steerInboxDir,
+        steerPollIntervalMs: 50,
+      },
+      {
+        magpieGatewayKey: "sk-magpie-key-test",
+        railpackOutDir,
+      },
+    );
+
+    // Wait until the first request for req-steer-base starts, then drop a steer payload during tool execution
+    await new Promise((r) => setTimeout(r, 80));
+    await fs.writeFile(
+      path.join(steerInboxDir, "0001-del-steer-1.json"),
+      JSON.stringify({
+        id: 1,
+        deliveryId: "del-steer-1",
+        actor: "alice",
+        prompt: "INFLIGHT_STEER_MESSAGE",
+        createdAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+
+    const steerRes = await steerRunPromise;
+    expect(steerRes.success).toBe(true);
+    expect(steerRes.steeredDeliveryIds).toEqual(["del-steer-1"]);
+    const steerReqs = seenRequests.slice(reqCountBeforeSteer);
+    expect(
+      steerReqs.some((r) =>
+        r.messages.some(
+          (m) => m.role === "user" && JSON.stringify(m.content).includes("INFLIGHT_STEER_MESSAGE"),
+        ),
+      ),
+    ).toBe(true);
 
     await fs.rm(tmpDir, { recursive: true, force: true });
   });

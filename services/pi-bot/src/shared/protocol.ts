@@ -35,6 +35,14 @@ export interface BootstrapRailpackResult {
   readonly executedSteps: readonly string[];
 }
 
+export interface SteerMessagePayload {
+  readonly id: number;
+  readonly deliveryId: string;
+  readonly actor: string;
+  readonly prompt: string;
+  readonly createdAt: string;
+}
+
 export interface RunnerTaskPayload {
   readonly outputPath: string;
   readonly sessionPath: string;
@@ -61,6 +69,8 @@ export interface RunnerTaskPayload {
   readonly magpieDir?: string;
   readonly magpieMcpEnabled?: boolean;
   readonly gitIdentity?: GitIdentity;
+  readonly steerInboxDir?: string;
+  readonly steerPollIntervalMs?: number;
 }
 
 export interface PublishOutcome {
@@ -78,4 +88,5 @@ export interface RunnerTaskResult {
   readonly syncMethod?: "none" | "git";
   readonly published?: PublishOutcome;
   readonly reports?: readonly string[];
+  readonly steeredDeliveryIds?: readonly string[];
 }

@@ -5,6 +5,38 @@ export type MagpieApiKind =
   | "openai-completions"
   | "openai-responses";
 
+export type InFlightMode = "rerun" | "steer";
+
+export type TriageApiKind =
+  | "system-one"
+  | "openai-completions"
+  | "openai-responses";
+
+export interface MagpieSteerRules {
+  readonly explicitTriggerOnly?: boolean;
+  readonly sameActorOnly?: boolean;
+  readonly maxSteersPerTurn?: number;
+}
+
+export interface MagpieTriageSection {
+  readonly enabled?: boolean;
+  readonly api?: TriageApiKind;
+  readonly model?: string;
+  readonly url?: string;
+  readonly token?: string;
+  readonly timeoutMs?: number;
+  readonly minConfidence?: number;
+  readonly minProbability?: number;
+  readonly noulThreshold?: number;
+}
+
+export interface MagpieReplySection {
+  readonly debounceMs?: number;
+  readonly inFlightMode?: InFlightMode;
+  readonly steerRules?: MagpieSteerRules;
+  readonly triage?: MagpieTriageSection;
+}
+
 export interface MagpieGatewaySection {
   readonly url?: string;
   readonly token?: string;
@@ -26,6 +58,8 @@ export interface MagpieSyncSection {
 export interface MagpieRepoConfig {
   readonly gateway?: MagpieGatewaySection;
   readonly model: string;
+  readonly allowUsers?: readonly string[];
+  readonly reply?: MagpieReplySection;
   readonly sync: MagpieSyncSection;
 }
 
@@ -42,6 +76,10 @@ export interface ResolvedGatewayConfig {
 
 export const DEFAULT_SYNC_INTERVAL_MINUTES = 3;
 export const DEFAULT_MAGPIE_GATEWAY_URL = "http://magpie-gateway.flycast";
+export const DEFAULT_DEBOUNCE_MS = 2500;
+export const DEFAULT_MAX_STEERS_PER_TURN = 3;
+export const DEFAULT_TRIAGE_TIMEOUT_MS = 15_000;
+export const DEFAULT_TRIAGE_NOUL_THRESHOLD = 0.5;
 
 /** Repository-relative path of the Magpie repository configuration file. */
 export const MAGPIE_CONFIG_PATH = ".github/magpie.yaml";
@@ -51,6 +89,22 @@ const VALID_APIS = new Set<MagpieApiKind>([
   "openai-completions",
   "openai-responses",
 ]);
+
+const VALID_IN_FLIGHT_MODES = new Set<InFlightMode>(["rerun", "steer"]);
+
+const VALID_TRIAGE_APIS = new Set<TriageApiKind>([
+  "system-one",
+  "openai-completions",
+  "openai-responses",
+]);
+
+function parseUnitInterval(value: unknown, fieldPath: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error(`${MAGPIE_CONFIG_PATH} \`${fieldPath}\` must be between 0 and 1`);
+  }
+  return value;
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -149,9 +203,189 @@ export function parseMagpieYaml(raw: string): MagpieRepoConfig {
     ...(mcpToolsHash ? { mcpToolsHash } : {}),
   };
 
+  let allowUsers: string[] | undefined;
+  if (parsed.allow_users !== undefined) {
+    if (!Array.isArray(parsed.allow_users)) {
+      throw new Error(`${MAGPIE_CONFIG_PATH} \`allow_users\` must be an array of GitHub logins or numeric IDs`);
+    }
+    const normalized: string[] = [];
+    for (const entry of parsed.allow_users) {
+      if (typeof entry === "string" && entry.trim().length > 0) {
+        normalized.push(entry.trim());
+      } else if (typeof entry === "number" && Number.isInteger(entry) && entry > 0) {
+        normalized.push(String(entry));
+      } else {
+        throw new Error(
+          `${MAGPIE_CONFIG_PATH} \`allow_users\` entries must be non-empty strings or positive integers`,
+        );
+      }
+    }
+    allowUsers = normalized;
+  }
+
+  let reply: MagpieReplySection | undefined;
+  if (parsed.reply !== undefined) {
+    if (!isPlainRecord(parsed.reply)) {
+      throw new Error(`${MAGPIE_CONFIG_PATH} \`reply\` must be a mapping`);
+    }
+
+    let debounceMs: number | undefined;
+    if (parsed.reply.debounce_ms !== undefined) {
+      const val = parsed.reply.debounce_ms;
+      if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+        throw new Error(`${MAGPIE_CONFIG_PATH} \`reply.debounce_ms\` must be a non-negative number`);
+      }
+      debounceMs = Math.round(val);
+    }
+
+    let inFlightMode: InFlightMode | undefined;
+    if (parsed.reply.in_flight_mode !== undefined) {
+      if (
+        typeof parsed.reply.in_flight_mode !== "string" ||
+        !VALID_IN_FLIGHT_MODES.has(parsed.reply.in_flight_mode.trim() as InFlightMode)
+      ) {
+        throw new Error(
+          `${MAGPIE_CONFIG_PATH} \`reply.in_flight_mode\` must be one of: ${Array.from(VALID_IN_FLIGHT_MODES).join(", ")}`,
+        );
+      }
+      inFlightMode = parsed.reply.in_flight_mode.trim() as InFlightMode;
+    }
+
+    let steerRules: MagpieSteerRules | undefined;
+    if (parsed.reply.steer_rules !== undefined) {
+      if (!isPlainRecord(parsed.reply.steer_rules)) {
+        throw new Error(`${MAGPIE_CONFIG_PATH} \`reply.steer_rules\` must be a mapping`);
+      }
+      const sr = parsed.reply.steer_rules;
+      let explicitTriggerOnly: boolean | undefined;
+      if (sr.explicit_trigger_only !== undefined) {
+        if (typeof sr.explicit_trigger_only !== "boolean") {
+          throw new Error(`${MAGPIE_CONFIG_PATH} \`reply.steer_rules.explicit_trigger_only\` must be a boolean`);
+        }
+        explicitTriggerOnly = sr.explicit_trigger_only;
+      }
+      let sameActorOnly: boolean | undefined;
+      if (sr.same_actor_only !== undefined) {
+        if (typeof sr.same_actor_only !== "boolean") {
+          throw new Error(`${MAGPIE_CONFIG_PATH} \`reply.steer_rules.same_actor_only\` must be a boolean`);
+        }
+        sameActorOnly = sr.same_actor_only;
+      }
+      let maxSteersPerTurn: number | undefined;
+      if (sr.max_steers_per_turn !== undefined) {
+        if (typeof sr.max_steers_per_turn !== "number" || !Number.isFinite(sr.max_steers_per_turn) || sr.max_steers_per_turn <= 0) {
+          throw new Error(`${MAGPIE_CONFIG_PATH} \`reply.steer_rules.max_steers_per_turn\` must be a positive number`);
+        }
+        maxSteersPerTurn = Math.round(sr.max_steers_per_turn);
+      }
+      if (
+        explicitTriggerOnly !== undefined ||
+        sameActorOnly !== undefined ||
+        maxSteersPerTurn !== undefined
+      ) {
+        steerRules = {
+          ...(explicitTriggerOnly !== undefined ? { explicitTriggerOnly } : {}),
+          ...(sameActorOnly !== undefined ? { sameActorOnly } : {}),
+          ...(maxSteersPerTurn !== undefined ? { maxSteersPerTurn } : {}),
+        };
+      }
+    }
+
+    let triage: MagpieTriageSection | undefined;
+    if (parsed.reply.triage !== undefined) {
+      if (!isPlainRecord(parsed.reply.triage)) {
+        throw new Error(`${MAGPIE_CONFIG_PATH} \`reply.triage\` must be a mapping`);
+      }
+      const tr = parsed.reply.triage;
+      let enabled: boolean | undefined;
+      if (tr.enabled !== undefined) {
+        if (typeof tr.enabled !== "boolean") {
+          throw new Error(`${MAGPIE_CONFIG_PATH} \`reply.triage.enabled\` must be a boolean`);
+        }
+        enabled = tr.enabled;
+      }
+      let api: TriageApiKind | undefined;
+      if (tr.api !== undefined) {
+        if (typeof tr.api !== "string" || !VALID_TRIAGE_APIS.has(tr.api.trim() as TriageApiKind)) {
+          throw new Error(
+            `${MAGPIE_CONFIG_PATH} \`reply.triage.api\` must be one of: ${Array.from(VALID_TRIAGE_APIS).join(", ")}`,
+          );
+        }
+        api = tr.api.trim() as TriageApiKind;
+      }
+      const model =
+        typeof tr.model === "string" && tr.model.trim().length > 0 ? tr.model.trim() : undefined;
+      const url =
+        typeof tr.url === "string" && tr.url.trim().length > 0 ? tr.url.trim() : undefined;
+      const token =
+        typeof tr.token === "string" && tr.token.trim().length > 0 ? tr.token.trim() : undefined;
+      let timeoutMs: number | undefined;
+      if (tr.timeout_ms !== undefined) {
+        if (typeof tr.timeout_ms !== "number" || !Number.isFinite(tr.timeout_ms) || tr.timeout_ms <= 0) {
+          throw new Error(`${MAGPIE_CONFIG_PATH} \`reply.triage.timeout_ms\` must be a positive number`);
+        }
+        timeoutMs = Math.round(tr.timeout_ms);
+      }
+      const minConfidence = parseUnitInterval(tr.min_confidence, "reply.triage.min_confidence");
+      const minProbability = parseUnitInterval(tr.min_probability, "reply.triage.min_probability");
+      const noulThreshold = parseUnitInterval(tr.noul_threshold, "reply.triage.noul_threshold");
+
+      if (
+        (api === "openai-completions" || api === "openai-responses") &&
+        (minConfidence !== undefined ||
+          minProbability !== undefined ||
+          noulThreshold !== undefined)
+      ) {
+        throw new Error(
+          `${MAGPIE_CONFIG_PATH} \`reply.triage.min_confidence\`, \`min_probability\`, and \`noul_threshold\` only apply to \`api: system-one\``,
+        );
+      }
+
+      if (
+        enabled !== undefined ||
+        api !== undefined ||
+        model !== undefined ||
+        url !== undefined ||
+        token !== undefined ||
+        timeoutMs !== undefined ||
+        minConfidence !== undefined ||
+        minProbability !== undefined ||
+        noulThreshold !== undefined
+      ) {
+        triage = {
+          ...(enabled !== undefined ? { enabled } : {}),
+          ...(api !== undefined ? { api } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(url !== undefined ? { url } : {}),
+          ...(token !== undefined ? { token } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(minConfidence !== undefined ? { minConfidence } : {}),
+          ...(minProbability !== undefined ? { minProbability } : {}),
+          ...(noulThreshold !== undefined ? { noulThreshold } : {}),
+        };
+      }
+    }
+
+    if (
+      debounceMs !== undefined ||
+      inFlightMode !== undefined ||
+      steerRules !== undefined ||
+      triage !== undefined
+    ) {
+      reply = {
+        ...(debounceMs !== undefined ? { debounceMs } : {}),
+        ...(inFlightMode !== undefined ? { inFlightMode } : {}),
+        ...(steerRules !== undefined ? { steerRules } : {}),
+        ...(triage !== undefined ? { triage } : {}),
+      };
+    }
+  }
+
   return {
     ...(gateway ? { gateway } : {}),
     model: rawModel.trim(),
+    ...(allowUsers !== undefined ? { allowUsers } : {}),
+    ...(reply !== undefined ? { reply } : {}),
     sync,
   };
 }
@@ -172,6 +406,55 @@ export function serializeMagpieYaml(config: MagpieRepoConfig): string {
 
   doc.model = config.model;
 
+  if (config.allowUsers !== undefined) {
+    doc.allow_users = [...config.allowUsers];
+  }
+
+  if (config.reply) {
+    const replyObj: Record<string, unknown> = {};
+    if (config.reply.debounceMs !== undefined) replyObj.debounce_ms = config.reply.debounceMs;
+    if (config.reply.inFlightMode !== undefined) replyObj.in_flight_mode = config.reply.inFlightMode;
+    if (config.reply.steerRules) {
+      const srObj: Record<string, unknown> = {};
+      if (config.reply.steerRules.explicitTriggerOnly !== undefined) {
+        srObj.explicit_trigger_only = config.reply.steerRules.explicitTriggerOnly;
+      }
+      if (config.reply.steerRules.sameActorOnly !== undefined) {
+        srObj.same_actor_only = config.reply.steerRules.sameActorOnly;
+      }
+      if (config.reply.steerRules.maxSteersPerTurn !== undefined) {
+        srObj.max_steers_per_turn = config.reply.steerRules.maxSteersPerTurn;
+      }
+      if (Object.keys(srObj).length > 0) {
+        replyObj.steer_rules = srObj;
+      }
+    }
+    if (config.reply.triage) {
+      const trObj: Record<string, unknown> = {};
+      if (config.reply.triage.enabled !== undefined) trObj.enabled = config.reply.triage.enabled;
+      if (config.reply.triage.api !== undefined) trObj.api = config.reply.triage.api;
+      if (config.reply.triage.model !== undefined) trObj.model = config.reply.triage.model;
+      if (config.reply.triage.url !== undefined) trObj.url = config.reply.triage.url;
+      if (config.reply.triage.token !== undefined) trObj.token = config.reply.triage.token;
+      if (config.reply.triage.timeoutMs !== undefined) trObj.timeout_ms = config.reply.triage.timeoutMs;
+      if (config.reply.triage.minConfidence !== undefined) {
+        trObj.min_confidence = config.reply.triage.minConfidence;
+      }
+      if (config.reply.triage.minProbability !== undefined) {
+        trObj.min_probability = config.reply.triage.minProbability;
+      }
+      if (config.reply.triage.noulThreshold !== undefined) {
+        trObj.noul_threshold = config.reply.triage.noulThreshold;
+      }
+      if (Object.keys(trObj).length > 0) {
+        replyObj.triage = trObj;
+      }
+    }
+    if (Object.keys(replyObj).length > 0) {
+      doc.reply = replyObj;
+    }
+  }
+
   const syncObj: Record<string, unknown> = {
     interval_minutes: config.sync.intervalMinutes,
   };
@@ -189,6 +472,20 @@ export function inferMagpieApi(modelId: string): MagpieApiKind {
   const normalized = modelId.trim().toLowerCase();
   if (normalized.startsWith("claude") || normalized.includes("/claude")) {
     return "anthropic-messages";
+  }
+  return "openai-completions";
+}
+
+/** Infer the triage classifier wire protocol from a model identifier. */
+export function inferTriageApi(modelId: string): TriageApiKind {
+  const normalized = modelId.trim().toLowerCase();
+  if (
+    normalized.startsWith("jev") ||
+    normalized.includes("/jev") ||
+    normalized.includes("system-one") ||
+    normalized.includes("systemone")
+  ) {
+    return "system-one";
   }
   return "openai-completions";
 }

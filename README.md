@@ -29,7 +29,7 @@ flowchart LR
 
 ## Workflows
 
-### 1. `/pi` Task Execution Flow
+### 1. `/pi` & Slow-Path Triage Execution Flow
 
 ```mermaid
 sequenceDiagram
@@ -37,13 +37,19 @@ sequenceDiagram
   actor User
   participant GH as GitHub
   participant Bot as pi-bot
+  participant Triage as System One / OpenAI Triage
   participant Sprite as Fly Sprite
   participant Magpie as magpie-gateway
 
-  User->>GH: comment /pi ...
+  User->>GH: issue / comment
   GH->>Bot: signed webhook
-  Bot->>GH: 202 + eyes reaction
-  Bot->>Bot: enqueue per-repo job
+  Bot->>Bot: programmatic check (owner / allow_users / /pi / prior thread)
+  alt non-/pi on /pi-handled thread with triage configured
+    Bot->>Triage: /v1/systemone (Noul+Choice) or /v1/{chat/completions,responses}
+    Triage-->>Bot: ignore | candidate (buffer) | explicit_request
+  end
+  Bot->>GH: 202 + eyes reaction (for explicit_request)
+  Bot->>Bot: 2.5s debounce merge (or in-flight rerun / steer)
 
   opt first run or stale checkpoint
     Bot->>Sprite: bootstrap runner + magpie config

@@ -56,13 +56,53 @@ export interface MentionJobPayload {
   readonly title: string;
   readonly issueBody: string;
   readonly actor: string;
+  readonly actorId?: number;
   readonly userPrompt: string;
+  readonly viaTrigger?: boolean;
   readonly triggerItemType: "issue" | "issue_comment" | "pr_review_comment";
   readonly triggerCommentId?: number;
   readonly eyesReactionId?: number;
   readonly reviewCommentPath?: string;
   readonly reviewCommentLine?: number;
   readonly reviewCommentDiffHunk?: string;
+}
+
+export type ThreadMessageLevel = "explicit_request" | "candidate";
+
+export type ThreadMessageStatus =
+  | "pending"
+  | "buffered"
+  | "in_flight"
+  | "steered"
+  | "consumed";
+
+export interface ThreadMessageRecord {
+  readonly id: number;
+  readonly deliveryId: string;
+  readonly repoFullName: string;
+  readonly issueNumber: number;
+  readonly installationId: number;
+  readonly owner: string;
+  readonly repo: string;
+  readonly isPullRequest: boolean;
+  readonly title: string;
+  readonly issueBody: string;
+  readonly actor: string;
+  readonly actorId: number | null;
+  readonly userPrompt: string;
+  readonly rawBody: string;
+  readonly level: ThreadMessageLevel;
+  readonly viaTrigger: boolean;
+  readonly triggerItemType: "issue" | "issue_comment" | "pr_review_comment";
+  readonly triggerCommentId: number | null;
+  readonly eyesReactionId: number | null;
+  readonly reviewCommentPath: string | null;
+  readonly reviewCommentLine: number | null;
+  readonly reviewCommentDiffHunk: string | null;
+  readonly status: ThreadMessageStatus;
+  readonly jobId: number | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
 }
 
 export interface RefreshSnapshotJobPayload {
@@ -86,6 +126,7 @@ export interface JobRecord {
   readonly status: JobStatus;
   readonly phase: JobPhase;
   readonly attempt: number;
+  readonly runAfter: string | null;
   readonly leaseExpiresAt: string | null;
   readonly heartbeatAt: string | null;
   readonly payload: JobPayload;
@@ -180,6 +221,7 @@ export class ControlDb {
         status TEXT NOT NULL,
         phase TEXT NOT NULL DEFAULT 'queued',
         attempt INTEGER NOT NULL DEFAULT 0,
+        run_after TEXT,
         lease_expires_at TEXT,
         heartbeat_at TEXT,
         payload_json TEXT NOT NULL,
@@ -187,6 +229,35 @@ export class ControlDb {
         published_sha TEXT,
         published_url TEXT,
         duration_ms INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS thread_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        delivery_id TEXT NOT NULL UNIQUE,
+        repo_full_name TEXT NOT NULL,
+        issue_number INTEGER NOT NULL,
+        installation_id INTEGER NOT NULL,
+        owner TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        is_pull_request INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL,
+        issue_body TEXT NOT NULL DEFAULT '',
+        actor TEXT NOT NULL,
+        actor_id INTEGER,
+        user_prompt TEXT NOT NULL,
+        raw_body TEXT NOT NULL DEFAULT '',
+        level TEXT NOT NULL,
+        via_trigger INTEGER NOT NULL DEFAULT 0,
+        trigger_item_type TEXT NOT NULL,
+        trigger_comment_id INTEGER,
+        eyes_reaction_id INTEGER,
+        review_comment_path TEXT,
+        review_comment_line INTEGER,
+        review_comment_diff_hunk TEXT,
+        status TEXT NOT NULL,
+        job_id INTEGER,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -204,12 +275,16 @@ export class ControlDb {
 
       CREATE INDEX IF NOT EXISTS idx_jobs_status_repo
         ON jobs (status, repo_full_name, id);
+
+      CREATE INDEX IF NOT EXISTS idx_thread_messages_lookup
+        ON thread_messages (repo_full_name, issue_number, status, id);
     `);
 
     this.migrateRepoSpritesColumns();
     this.ensureColumn("jobs", "issue_number", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("jobs", "phase", "TEXT NOT NULL DEFAULT 'queued'");
     this.ensureColumn("jobs", "attempt", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("jobs", "run_after", "TEXT");
     this.ensureColumn("jobs", "lease_expires_at", "TEXT");
     this.ensureColumn("jobs", "heartbeat_at", "TEXT");
     this.ensureColumn("jobs", "published_sha", "TEXT");
@@ -217,6 +292,26 @@ export class ControlDb {
     this.ensureColumn("jobs", "duration_ms", "INTEGER");
 
     const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE thread_messages
+         SET status = 'consumed', updated_at = ?
+         WHERE status = 'in_flight'
+           AND job_id IN (SELECT id FROM jobs WHERE status = 'running' AND attempt >= ?)`,
+      )
+      .run(now, this.maxAttempts);
+
+    this.db
+      .prepare(
+        `UPDATE thread_messages
+         SET status = CASE WHEN level = 'candidate' THEN 'buffered' ELSE 'pending' END,
+             job_id = NULL,
+             updated_at = ?
+         WHERE status = 'in_flight'
+           AND job_id IN (SELECT id FROM jobs WHERE status = 'running' AND attempt < ?)`,
+      )
+      .run(now, this.maxAttempts);
+
     this.db
       .prepare(
         `UPDATE jobs
@@ -566,20 +661,483 @@ export class ControlDb {
     return row?.found === 1;
   }
 
-  enqueueJob(payload: JobPayload): { enqueued: boolean; id?: number } {
+  hasDeliveryId(deliveryId: string): boolean {
+    if (this.hasJobByDeliveryId(deliveryId)) return true;
+    const row = this.db
+      .prepare("SELECT 1 AS found FROM thread_messages WHERE delivery_id = ? LIMIT 1")
+      .get(deliveryId) as { found?: number } | undefined;
+    return row?.found === 1;
+  }
+
+  hasPiHandledThread(repoFullName: string, issueNumber: number): boolean {
+    if (issueNumber <= 0) return false;
+    const threadRow = this.db
+      .prepare("SELECT 1 AS found FROM threads WHERE repo_full_name = ? AND issue_number = ? LIMIT 1")
+      .get(repoFullName, issueNumber) as { found?: number } | undefined;
+    if (threadRow?.found === 1) return true;
+
+    const jobRow = this.db
+      .prepare(
+        `SELECT 1 AS found FROM jobs
+         WHERE repo_full_name = ? AND issue_number = ? AND status IN ('queued', 'running', 'done')
+         LIMIT 1`,
+      )
+      .get(repoFullName, issueNumber) as { found?: number } | undefined;
+    if (jobRow?.found === 1) return true;
+
+    const msgRow = this.db
+      .prepare(
+        `SELECT 1 AS found FROM thread_messages
+         WHERE repo_full_name = ? AND issue_number = ? AND level = 'explicit_request'
+         LIMIT 1`,
+      )
+      .get(repoFullName, issueNumber) as { found?: number } | undefined;
+    return msgRow?.found === 1;
+  }
+
+  insertThreadMessage(input: {
+    readonly payload: MentionJobPayload;
+    readonly rawBody?: string;
+    readonly level: ThreadMessageLevel;
+    readonly status: Extract<ThreadMessageStatus, "pending" | "buffered">;
+    readonly jobId?: number | null;
+  }): { inserted: boolean; id?: number } {
+    const p = input.payload;
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO thread_messages (
+           delivery_id, repo_full_name, issue_number, installation_id, owner, repo,
+           is_pull_request, title, issue_body, actor, actor_id, user_prompt, raw_body,
+           level, via_trigger, trigger_item_type, trigger_comment_id, eyes_reaction_id,
+           review_comment_path, review_comment_line, review_comment_diff_hunk,
+           status, job_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        p.deliveryId,
+        p.repoFullName,
+        p.issueNumber,
+        p.installationId,
+        p.owner,
+        p.repo,
+        p.isPullRequest ? 1 : 0,
+        p.title,
+        p.issueBody,
+        p.actor,
+        p.actorId ?? null,
+        p.userPrompt,
+        input.rawBody ?? p.userPrompt,
+        input.level,
+        p.viaTrigger ? 1 : 0,
+        p.triggerItemType,
+        p.triggerCommentId ?? null,
+        p.eyesReactionId ?? null,
+        p.reviewCommentPath ?? null,
+        p.reviewCommentLine ?? null,
+        p.reviewCommentDiffHunk ?? null,
+        input.status,
+        input.jobId ?? null,
+        now,
+        now,
+      );
+    if (res.changes === 0) {
+      return { inserted: false };
+    }
+    return { inserted: true, id: Number(res.lastInsertRowid) };
+  }
+
+  private mapThreadMessageRow(row: {
+    id: number;
+    delivery_id: string;
+    repo_full_name: string;
+    issue_number: number;
+    installation_id: number;
+    owner: string;
+    repo: string;
+    is_pull_request: number;
+    title: string;
+    issue_body: string;
+    actor: string;
+    actor_id: number | null;
+    user_prompt: string;
+    raw_body: string;
+    level: ThreadMessageLevel;
+    via_trigger: number;
+    trigger_item_type: "issue" | "issue_comment" | "pr_review_comment";
+    trigger_comment_id: number | null;
+    eyes_reaction_id: number | null;
+    review_comment_path: string | null;
+    review_comment_line: number | null;
+    review_comment_diff_hunk: string | null;
+    status: ThreadMessageStatus;
+    job_id: number | null;
+    created_at: string;
+    updated_at: string;
+  }): ThreadMessageRecord {
+    return {
+      id: row.id,
+      deliveryId: row.delivery_id,
+      repoFullName: row.repo_full_name,
+      issueNumber: row.issue_number,
+      installationId: row.installation_id,
+      owner: row.owner,
+      repo: row.repo,
+      isPullRequest: row.is_pull_request === 1,
+      title: row.title,
+      issueBody: row.issue_body,
+      actor: row.actor,
+      actorId: row.actor_id,
+      userPrompt: row.user_prompt,
+      rawBody: row.raw_body,
+      level: row.level,
+      viaTrigger: row.via_trigger === 1,
+      triggerItemType: row.trigger_item_type,
+      triggerCommentId: row.trigger_comment_id,
+      eyesReactionId: row.eyes_reaction_id,
+      reviewCommentPath: row.review_comment_path,
+      reviewCommentLine: row.review_comment_line,
+      reviewCommentDiffHunk: row.review_comment_diff_hunk,
+      status: row.status,
+      jobId: row.job_id,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listThreadMessages(
+    repoFullName: string,
+    issueNumber: number,
+    statuses?: readonly ThreadMessageStatus[],
+  ): ThreadMessageRecord[] {
+    const baseSql = `SELECT id, delivery_id, repo_full_name, issue_number, installation_id, owner, repo,
+                            is_pull_request, title, issue_body, actor, actor_id, user_prompt, raw_body,
+                            level, via_trigger, trigger_item_type, trigger_comment_id, eyes_reaction_id,
+                            review_comment_path, review_comment_line, review_comment_diff_hunk,
+                            status, job_id, created_at, updated_at
+                     FROM thread_messages
+                     WHERE repo_full_name = ? AND issue_number = ?`;
+
+    if (statuses && statuses.length > 0) {
+      const placeholders = statuses.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(`${baseSql} AND status IN (${placeholders}) ORDER BY id ASC`)
+        .all(repoFullName, issueNumber, ...statuses) as Array<
+        Parameters<ControlDb["mapThreadMessageRow"]>[0]
+      >;
+      return rows.map((r) => this.mapThreadMessageRow(r));
+    }
+
+    const rows = this.db
+      .prepare(`${baseSql} ORDER BY id ASC`)
+      .all(repoFullName, issueNumber) as Array<Parameters<ControlDb["mapThreadMessageRow"]>[0]>;
+    return rows.map((r) => this.mapThreadMessageRow(r));
+  }
+
+  claimThreadMessagesForJob(
+    repoFullName: string,
+    issueNumber: number,
+    jobId: number,
+  ): { requests: ThreadMessageRecord[]; candidates: ThreadMessageRecord[] } {
+    if (issueNumber <= 0) {
+      return { requests: [], candidates: [] };
+    }
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT id, delivery_id, repo_full_name, issue_number, installation_id, owner, repo,
+                  is_pull_request, title, issue_body, actor, actor_id, user_prompt, raw_body,
+                  level, via_trigger, trigger_item_type, trigger_comment_id, eyes_reaction_id,
+                  review_comment_path, review_comment_line, review_comment_diff_hunk,
+                  status, job_id, created_at, updated_at
+           FROM thread_messages
+           WHERE repo_full_name = ? AND issue_number = ? AND status IN ('pending', 'buffered')
+           ORDER BY id ASC`,
+        )
+        .all(repoFullName, issueNumber) as Array<Parameters<ControlDb["mapThreadMessageRow"]>[0]>;
+
+      if (rows.length > 0) {
+        this.db
+          .prepare(
+            `UPDATE thread_messages
+             SET status = 'in_flight', job_id = ?, updated_at = ?
+             WHERE repo_full_name = ? AND issue_number = ? AND status IN ('pending', 'buffered')`,
+          )
+          .run(jobId, now, repoFullName, issueNumber);
+      }
+
+      this.db.exec("COMMIT");
+
+      const requests: ThreadMessageRecord[] = [];
+      const candidates: ThreadMessageRecord[] = [];
+      for (const row of rows) {
+        const mapped = this.mapThreadMessageRow({
+          ...row,
+          status: "in_flight",
+          job_id: jobId,
+          updated_at: now,
+        });
+        if (mapped.level === "candidate") {
+          candidates.push(mapped);
+        } else {
+          requests.push(mapped);
+        }
+      }
+      return { requests, candidates };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  finalizeThreadMessagesForJob(jobId: number, outcome: "consumed" | "requeue"): void {
+    const now = new Date().toISOString();
+    if (outcome === "consumed") {
+      this.db
+        .prepare(
+          `UPDATE thread_messages
+           SET status = 'consumed', updated_at = ?
+           WHERE job_id = ? AND status = 'in_flight'`,
+        )
+        .run(now, jobId);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE thread_messages
+           SET status = CASE WHEN level = 'candidate' THEN 'buffered' ELSE 'pending' END,
+               job_id = NULL,
+               updated_at = ?
+           WHERE job_id = ? AND status = 'in_flight'`,
+        )
+        .run(now, jobId);
+    }
+  }
+
+  markThreadMessagesSteered(
+    deliveryIds: readonly string[],
+    jobId: number,
+  ): ThreadMessageRecord[] {
+    if (deliveryIds.length === 0) return [];
+    const now = new Date().toISOString();
+    const placeholders = deliveryIds.map(() => "?").join(", ");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT id, delivery_id, repo_full_name, issue_number, installation_id, owner, repo,
+                  is_pull_request, title, issue_body, actor, actor_id, user_prompt, raw_body,
+                  level, via_trigger, trigger_item_type, trigger_comment_id, eyes_reaction_id,
+                  review_comment_path, review_comment_line, review_comment_diff_hunk,
+                  status, job_id, created_at, updated_at
+           FROM thread_messages
+           WHERE delivery_id IN (${placeholders})
+           ORDER BY id ASC`,
+        )
+        .all(...deliveryIds) as Array<Parameters<ControlDb["mapThreadMessageRow"]>[0]>;
+
+      this.db
+        .prepare(
+          `UPDATE thread_messages
+           SET status = 'steered', job_id = ?, updated_at = ?
+           WHERE delivery_id IN (${placeholders}) AND status IN ('pending', 'in_flight', 'buffered')`,
+        )
+        .run(jobId, now, ...deliveryIds);
+
+      this.db.exec("COMMIT");
+      return rows.map((row) =>
+        this.mapThreadMessageRow({
+          ...row,
+          status: "steered",
+          job_id: jobId,
+          updated_at: now,
+        }),
+      );
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  consumeDeliveryId(deliveryId: string, jobId: number): void {
+    this.db
+      .prepare(
+        `UPDATE thread_messages
+         SET status = 'consumed', job_id = COALESCE(job_id, ?), updated_at = ?
+         WHERE delivery_id = ? AND status IN ('pending', 'in_flight', 'buffered')`,
+      )
+      .run(jobId, new Date().toISOString(), deliveryId);
+  }
+
+  consumeBufferedCandidatesUpTo(
+    repoFullName: string,
+    issueNumber: number,
+    maxMessageId: number,
+    jobId: number,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE thread_messages
+         SET status = 'consumed', job_id = ?, updated_at = ?
+         WHERE repo_full_name = ? AND issue_number = ? AND level = 'candidate'
+           AND status = 'buffered' AND id <= ?`,
+      )
+      .run(jobId, new Date().toISOString(), repoFullName, issueNumber, maxMessageId);
+  }
+
+  findQueuedMentionJobForIssue(
+    repoFullName: string,
+    issueNumber: number,
+  ): JobRecord | undefined {
+    if (issueNumber <= 0) return undefined;
+    const row = this.db
+      .prepare(
+        `SELECT id, delivery_id, repo_full_name, status, phase, attempt, run_after,
+                lease_expires_at, heartbeat_at, payload_json, error, published_sha,
+                published_url, duration_ms, created_at, updated_at
+         FROM jobs
+         WHERE repo_full_name = ? AND issue_number = ? AND status = 'queued'
+         ORDER BY id DESC
+         LIMIT 1`,
+      )
+      .get(repoFullName, issueNumber) as Parameters<ControlDb["mapJobRow"]>[0] | undefined;
+    return row ? this.mapJobRow(row) : undefined;
+  }
+
+  findRunningMentionJobForIssue(
+    repoFullName: string,
+    issueNumber: number,
+  ): JobRecord | undefined {
+    if (issueNumber <= 0) return undefined;
+    const row = this.db
+      .prepare(
+        `SELECT id, delivery_id, repo_full_name, status, phase, attempt, run_after,
+                lease_expires_at, heartbeat_at, payload_json, error, published_sha,
+                published_url, duration_ms, created_at, updated_at
+         FROM jobs
+         WHERE repo_full_name = ? AND issue_number = ? AND status = 'running'
+         ORDER BY id DESC
+         LIMIT 1`,
+      )
+      .get(repoFullName, issueNumber) as Parameters<ControlDb["mapJobRow"]>[0] | undefined;
+    return row ? this.mapJobRow(row) : undefined;
+  }
+
+  getNextQueuedRunAfterMs(): number | null {
+    const row = this.db
+      .prepare(
+        `SELECT run_after FROM jobs
+         WHERE status = 'queued' AND run_after IS NOT NULL
+         ORDER BY run_after ASC
+         LIMIT 1`,
+      )
+      .get() as { run_after?: string | null } | undefined;
+    if (!row?.run_after) return null;
+    const ms = Date.parse(row.run_after);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  upsertOrMergeMentionJob(
+    payload: MentionJobPayload,
+    options: { readonly debounceMs: number; readonly maxDebounceWaitMs?: number },
+  ): { enqueued: boolean; merged: boolean; id: number; runAfter: string | null } {
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const debounceMs = Math.max(0, options.debounceMs);
+    const maxWaitMs = Math.max(
+      debounceMs,
+      options.maxDebounceWaitMs ?? Math.max(debounceMs * 4, 10_000),
+    );
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (payload.issueNumber > 0) {
+        const existing = this.db
+          .prepare(
+            `SELECT id, created_at FROM jobs
+             WHERE repo_full_name = ? AND issue_number = ? AND status = 'queued'
+             ORDER BY id DESC
+             LIMIT 1`,
+          )
+          .get(payload.repoFullName, payload.issueNumber) as
+          | { id: number; created_at: string }
+          | undefined;
+
+        if (existing) {
+          const createdMs = Date.parse(existing.created_at);
+          const capMs = Number.isFinite(createdMs) ? createdMs + maxWaitMs : nowMs + debounceMs;
+          const runAfter =
+            debounceMs > 0
+              ? new Date(Math.min(nowMs + debounceMs, capMs)).toISOString()
+              : null;
+          this.db
+            .prepare("UPDATE jobs SET run_after = ?, updated_at = ? WHERE id = ?")
+            .run(runAfter, now, existing.id);
+          this.db.exec("COMMIT");
+          return { enqueued: true, merged: true, id: existing.id, runAfter };
+        }
+      }
+
+      const runAfter = debounceMs > 0 ? new Date(nowMs + debounceMs).toISOString() : null;
+      const res = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO jobs (
+             delivery_id, repo_full_name, issue_number, status, phase, attempt, run_after,
+             payload_json, created_at, updated_at
+           ) VALUES (?, ?, ?, 'queued', 'queued', 0, ?, ?, ?, ?)`,
+        )
+        .run(
+          payload.deliveryId,
+          payload.repoFullName,
+          payload.issueNumber,
+          runAfter,
+          JSON.stringify(payload),
+          now,
+          now,
+        );
+
+      if (res.changes === 0) {
+        const dup = this.db
+          .prepare("SELECT id, run_after FROM jobs WHERE delivery_id = ? LIMIT 1")
+          .get(payload.deliveryId) as { id: number; run_after: string | null } | undefined;
+        this.db.exec("COMMIT");
+        return {
+          enqueued: false,
+          merged: false,
+          id: dup?.id ?? 0,
+          runAfter: dup?.run_after ?? null,
+        };
+      }
+
+      const id = Number(res.lastInsertRowid);
+      this.db.exec("COMMIT");
+      return { enqueued: true, merged: false, id, runAfter };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  enqueueJob(
+    payload: JobPayload,
+    options?: { readonly runAfter?: string | null },
+  ): { enqueued: boolean; id?: number } {
     const now = new Date().toISOString();
     const issueNumber = payload.kind === "mention" ? payload.issueNumber : 0;
+    const runAfter = options?.runAfter ?? null;
     const res = this.db
       .prepare(
         `INSERT OR IGNORE INTO jobs (
-           delivery_id, repo_full_name, issue_number, status, phase, attempt,
+           delivery_id, repo_full_name, issue_number, status, phase, attempt, run_after,
            payload_json, created_at, updated_at
-         ) VALUES (?, ?, ?, 'queued', 'queued', 0, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, 'queued', 'queued', 0, ?, ?, ?, ?)`,
       )
       .run(
         payload.deliveryId,
         payload.repoFullName,
         issueNumber,
+        runAfter,
         JSON.stringify(payload),
         now,
         now,
@@ -629,6 +1187,44 @@ export class ControlDb {
     }
   }
 
+  private mapJobRow(row: {
+    id: number;
+    delivery_id: string;
+    repo_full_name: string;
+    status: JobStatus;
+    phase: JobPhase;
+    attempt: number;
+    run_after: string | null;
+    lease_expires_at: string | null;
+    heartbeat_at: string | null;
+    payload_json: string;
+    error: string | null;
+    published_sha: string | null;
+    published_url: string | null;
+    duration_ms: number | null;
+    created_at: string;
+    updated_at: string;
+  }): JobRecord {
+    return {
+      id: row.id,
+      deliveryId: row.delivery_id,
+      repoFullName: row.repo_full_name,
+      status: row.status,
+      phase: row.phase,
+      attempt: row.attempt,
+      runAfter: row.run_after,
+      leaseExpiresAt: row.lease_expires_at,
+      heartbeatAt: row.heartbeat_at,
+      payload: parseJobPayload(row.payload_json),
+      error: row.error,
+      publishedSha: row.published_sha,
+      publishedUrl: row.published_url,
+      durationMs: row.duration_ms,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
   claimNextJob(leaseSeconds = 900): JobRecord | undefined {
     const nowDate = new Date();
     const now = nowDate.toISOString();
@@ -636,6 +1232,18 @@ export class ControlDb {
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.db
+        .prepare(
+          `UPDATE thread_messages
+           SET status = 'consumed', updated_at = ?
+           WHERE status = 'in_flight'
+             AND job_id IN (
+               SELECT id FROM jobs
+               WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? AND attempt >= ?
+             )`,
+        )
+        .run(now, now, this.maxAttempts);
+
       this.db
         .prepare(
           `UPDATE jobs
@@ -647,12 +1255,12 @@ export class ControlDb {
 
       const row = this.db
         .prepare(
-          `SELECT id, delivery_id, repo_full_name, status, phase, attempt, lease_expires_at,
-                  heartbeat_at, payload_json, error, published_sha, published_url,
-                  duration_ms, created_at, updated_at
+          `SELECT id, delivery_id, repo_full_name, status, phase, attempt, run_after,
+                  lease_expires_at, heartbeat_at, payload_json, error, published_sha,
+                  published_url, duration_ms, created_at, updated_at
            FROM jobs j
            WHERE (
-             j.status = 'queued'
+             (j.status = 'queued' AND (j.run_after IS NULL OR j.run_after <= ?))
              OR (j.status = 'running' AND j.lease_expires_at IS NOT NULL AND j.lease_expires_at < ? AND j.attempt < ?)
            )
            AND NOT EXISTS (
@@ -665,24 +1273,8 @@ export class ControlDb {
            ORDER BY j.id ASC
            LIMIT 1`,
         )
-        .get(now, this.maxAttempts, now) as
-        | {
-            id: number;
-            delivery_id: string;
-            repo_full_name: string;
-            status: JobStatus;
-            phase: JobPhase;
-            attempt: number;
-            lease_expires_at: string | null;
-            heartbeat_at: string | null;
-            payload_json: string;
-            error: string | null;
-            published_sha: string | null;
-            published_url: string | null;
-            duration_ms: number | null;
-            created_at: string;
-            updated_at: string;
-          }
+        .get(now, now, this.maxAttempts, now) as
+        | Parameters<ControlDb["mapJobRow"]>[0]
         | undefined;
 
       if (!row) {
@@ -700,26 +1292,31 @@ export class ControlDb {
         )
         .run(nextAttempt, leaseExpiresAt, now, now, row.id);
 
+      // If reclaiming an expired running job, revert its in_flight messages so this attempt re-claims them.
+      if (row.status === "running") {
+        this.db
+          .prepare(
+            `UPDATE thread_messages
+             SET status = CASE WHEN level = 'candidate' THEN 'buffered' ELSE 'pending' END,
+                 job_id = NULL,
+                 updated_at = ?
+             WHERE job_id = ? AND status = 'in_flight'`,
+          )
+          .run(now, row.id);
+      }
+
       this.db.exec("COMMIT");
       if (updated.changes === 0) return undefined;
 
-      return {
-        id: row.id,
-        deliveryId: row.delivery_id,
-        repoFullName: row.repo_full_name,
+      return this.mapJobRow({
+        ...row,
         status: "running",
         phase: "sync",
         attempt: nextAttempt,
-        leaseExpiresAt,
-        heartbeatAt: now,
-        payload: parseJobPayload(row.payload_json),
-        error: row.error,
-        publishedSha: row.published_sha,
-        publishedUrl: row.published_url,
-        durationMs: row.duration_ms,
-        createdAt: row.created_at,
-        updatedAt: now,
-      };
+        lease_expires_at: leaseExpiresAt,
+        heartbeat_at: now,
+        updated_at: now,
+      });
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
@@ -755,12 +1352,28 @@ export class ControlDb {
     if (row.attempt < this.maxAttempts) {
       this.db
         .prepare(
+          `UPDATE thread_messages
+           SET status = CASE WHEN level = 'candidate' THEN 'buffered' ELSE 'pending' END,
+               job_id = NULL,
+               updated_at = ?
+           WHERE job_id = ? AND status = 'in_flight'`,
+        )
+        .run(now, jobId);
+      this.db
+        .prepare(
           `UPDATE jobs
            SET status = 'queued', phase = 'interrupted', lease_expires_at = NULL, updated_at = ?
            WHERE id = ? AND status = 'running'`,
         )
         .run(now, jobId);
     } else {
+      this.db
+        .prepare(
+          `UPDATE thread_messages
+           SET status = 'consumed', updated_at = ?
+           WHERE job_id = ? AND status = 'in_flight'`,
+        )
+        .run(now, jobId);
       this.db
         .prepare(
           `UPDATE jobs
@@ -809,49 +1422,14 @@ export class ControlDb {
   getJob(jobId: number): JobRecord | undefined {
     const row = this.db
       .prepare(
-        `SELECT id, delivery_id, repo_full_name, status, phase, attempt, lease_expires_at,
-                heartbeat_at, payload_json, error, published_sha, published_url,
-                duration_ms, created_at, updated_at
+        `SELECT id, delivery_id, repo_full_name, status, phase, attempt, run_after,
+                lease_expires_at, heartbeat_at, payload_json, error, published_sha,
+                published_url, duration_ms, created_at, updated_at
          FROM jobs WHERE id = ?`,
       )
-      .get(jobId) as
-      | {
-          id: number;
-          delivery_id: string;
-          repo_full_name: string;
-          status: JobStatus;
-          phase: JobPhase;
-          attempt: number;
-          lease_expires_at: string | null;
-          heartbeat_at: string | null;
-          payload_json: string;
-          error: string | null;
-          published_sha: string | null;
-          published_url: string | null;
-          duration_ms: number | null;
-          created_at: string;
-          updated_at: string;
-        }
-      | undefined;
+      .get(jobId) as Parameters<ControlDb["mapJobRow"]>[0] | undefined;
 
-    if (!row) return undefined;
-    return {
-      id: row.id,
-      deliveryId: row.delivery_id,
-      repoFullName: row.repo_full_name,
-      status: row.status,
-      phase: row.phase,
-      attempt: row.attempt,
-      leaseExpiresAt: row.lease_expires_at,
-      heartbeatAt: row.heartbeat_at,
-      payload: parseJobPayload(row.payload_json),
-      error: row.error,
-      publishedSha: row.published_sha,
-      publishedUrl: row.published_url,
-      durationMs: row.duration_ms,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    };
+    return row ? this.mapJobRow(row) : undefined;
   }
 
   getThread(repoFullName: string, issueNumber: number): ThreadRecord | undefined {

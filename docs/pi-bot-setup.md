@@ -26,6 +26,25 @@ gateway:
   url: http://magpie-gateway.flycast
   token: sk-magpie-key-...
 model: claude-sonnet-4-6
+allow_users:
+  - alice
+  - 123456
+reply:
+  debounce_ms: 2500
+  in_flight_mode: rerun # or "steer"
+  steer_rules:
+    explicit_trigger_only: false
+    same_actor_only: false
+    max_steers_per_turn: 3
+  triage:
+    enabled: true
+    model: jev/system-one # or e.g. gpt-4o-mini / gpt-5-mini
+    api: system-one       # system-one | openai-completions | openai-responses
+    timeout_ms: 15000
+    # System One (api: system-one) calibrated routing thresholds only:
+    noul_threshold: 0.5
+    min_confidence: 0.6
+    min_probability: 0.7
 sync:
   interval_minutes: 3
   library_etag: "\"abc123...\""
@@ -35,11 +54,46 @@ sync:
   mcp_tools_hash: "..."
 ```
 
+- **Authorization & Programmatic Policy**:
+
+    1. Checks repository owner, `.github/magpie.yaml` `allow_users` (GitHub logins or numeric user IDs), `BOT_ALLOWED_USERS`, and `BOT_ALLOWED_ASSOCIATIONS`. Unauthorized authors are ignored immediately.
+    2. Messages matching `BOT_TRIGGER` (default `/pi`) are classified immediately as `explicit_request` (fast path).
+    3. Non-trigger messages on threads never handled by `/pi` are ignored by default.
+    4. Non-trigger messages on previously `/pi`-handled threads run through slow-path triage (if a triage model is configured) returning `ignore` (drop), `candidate` (buffered silently as context for the next explicit request), or `explicit_request` (triggers a turn). If no triage model is configured or triage fails, messages default to `ignore`.
+
+- **Slow-Path Triage Protocols (TypeSafe System One vs OpenAI)**:
+
+    | Protocol (`reply.triage.api`) | Endpoint | Request Shape | Response & Routing |
+    | :- | :- | :- | :- |
+    | `system-one` (inferred for `jev` / `system-one` models; [docs](https://docs.typesafe.ai/concepts/system-one)) | `POST /v1/systemone` | `{ model, state, questions }` evaluating Companion `noul` (`is_bot_relevant`) + `choice` (`message_level`) in parallel | Parses `{ model, answers, usage }`; gates on `noul_threshold` (default `0.5`), `min_confidence`, and `min_probability` |
+    | `openai-completions` | `POST /v1/chat/completions` | `{ model, messages, response_format: { type: "json_schema", ... } }` (falls back once to `json_object` on HTTP 400) | Parses `choices[0].message.content` JSON `{ level, reason }` |
+    | `openai-responses` | `POST /v1/responses` | `{ model, instructions, input, text: { format: { type: "json_schema", ... } } }` | Parses `output_text` / `output[].content[].text` JSON `{ level, reason }` |
+
+    Example OpenAI triage configuration (note: `noul_threshold`, `min_confidence`, and `min_probability` are rejected on OpenAI APIs):
+
+    ```yaml
+    reply:
+      triage:
+        enabled: true
+        api: openai-responses # or openai-completions
+        model: gpt-5-mini
+        timeout_ms: 15000
+    ```
+
+- **Debounce & In-Flight Handling**:
+
+    - Rapid `explicit_request` messages are debounced (`reply.debounce_ms`, default `2500` ms) and merged into a single turn.
+    - Messages arriving while a turn is running either merge into a follow-up rerun (`in_flight_mode: rerun`, default) or inject into the active `pi-durable` run (`in_flight_mode: steer`, governed by `steer_rules`, falling back to rerun if not consumed).
+
 - **Onboarding PR (`Configure Magpie`)**: When a commit is pushed to a repository's default branch without `.github/magpie.yaml`, `pi-bot` opens a `Configure Magpie` PR on `pi-bot/configure-magpie`.
+
     - **Merging** activates the repository and builds its initial Fly Sprite base checkpoint (`repo_rev` + Railpack + Magpie `AGENTS.md` & `skills`).
     - **Closing without merging** pauses checks for that repository and posts a comment with a `- [ ] Recheck this repository...` checkbox. Ticking `[x]` re-enables onboarding and opens a new PR.
+
 - **Periodic Drift Sync (`interval_minutes`, default `3`)**: `pi-bot` polls `GET /v1/magpie/library` (using `If-None-Match` -> `304`) and `POST /mcp/magpie/hub` (`tools/list`). When Magpie changes, `pi-bot` opens or updates a `Update Magpie configuration` PR on `pi-bot/magpie-sync` without altering the active Sprite checkpoint.
+
 - **PR Merge Refresh**: Whenever a PR merges into the default branch (including `Configure Magpie`, `Update Magpie configuration`, or feature PRs), `pi-bot` refreshes the Fly Sprite base checkpoint (`repo_rev`, `base_checkpoint_id`, `magpie_library_etag`).
+
 - Minimal `.github/magpie.yaml` (`model: claude-sonnet-4-6`) remains supported for manually configured repositories.
 
 ## 3. GitHub App Configuration
@@ -97,6 +151,12 @@ Create a GitHub App with:
 - `PI_BOT_QUEUE_MAX_PER_REPO` (default `10`): per-repository pending queue limit before returning HTTP `429`.
 - `PI_BOT_SESSION_MAX_BYTES` (default `67108864`): maximum `session.sqlite` size synced back from a Sprite.
 - `BOT_MAX_TURNS` (default `200`): `pi-durable` per-run turn limit.
+- `PI_BOT_DEBOUNCE_MS` (default `2500`): wake debounce window in milliseconds before running merged `explicit_request` messages.
+- `PI_BOT_IN_FLIGHT_MODE` (default `rerun`): fallback in-flight message mode (`rerun` or `steer`) when omitted from `.github/magpie.yaml`.
+- `PI_BOT_TRIAGE_ENABLED` (default `true`): enable/disable slow-path triage for previously `/pi`-handled threads.
+- `PI_BOT_TRIAGE_MODEL` (optional): default slow-path triage model (e.g. `jev/system-one` or `gpt-4o-mini`); when unset in both env and `.github/magpie.yaml`, non-trigger messages default to `ignore`.
+- `PI_BOT_TRIAGE_API` (optional): override inferred triage wire protocol (`system-one`, `openai-completions`, or `openai-responses`).
+- `PI_BOT_TRIAGE_TIMEOUT_MS` (default `15000`): slow-path triage HTTP timeout in milliseconds.
 
 ## 6. OpenTofu Provisioning & Deployment
 

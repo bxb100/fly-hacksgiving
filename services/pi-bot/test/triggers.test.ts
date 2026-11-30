@@ -85,4 +85,32 @@ describe("isAuthorizedAuthor", () => {
       }),
     ).toBe(true);
   });
+
+  it("allows repository owner and numeric GitHub user IDs in allowedUsers", () => {
+    expect(
+      isAuthorizedAuthor("AcmeOwner", "User", "NONE", defaultPolicy, {
+        repoOwner: "acmeowner",
+      }),
+    ).toBe(true);
+
+    expect(
+      isAuthorizedAuthor(
+        "renamed-user",
+        "User",
+        "NONE",
+        { ...defaultPolicy, allowedUsers: ["424242"] },
+        { authorId: 424242 },
+      ),
+    ).toBe(true);
+
+    expect(
+      isAuthorizedAuthor(
+        "other-user",
+        "User",
+        "NONE",
+        { ...defaultPolicy, allowedUsers: ["424242"] },
+        { authorId: 999999 },
+      ),
+    ).toBe(false);
+  });
 });

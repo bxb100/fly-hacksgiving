@@ -4,6 +4,11 @@ export interface AuthorAuthorizationPolicy {
   readonly allowBots: boolean;
 }
 
+export interface AuthorAuthorizationContext {
+  readonly authorId?: number | string;
+  readonly repoOwner?: string;
+}
+
 export const DEFAULT_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"] as const;
 
 function escapeRegex(value: string): string {
@@ -73,13 +78,16 @@ export function extractMentionPrompt(
 
 /**
  * Check whether the GitHub actor who triggered the event is authorized to run
- * the bot, matching `cv/pi-action` defaults (`OWNER`, `MEMBER`, `COLLABORATOR`).
+ * the bot: rejects bots unless `allowBots`, allows the repository owner,
+ * explicitly allowlisted logins or numeric GitHub user IDs, and allowed author
+ * associations (`OWNER`, `MEMBER`, `COLLABORATOR` by default).
  */
 export function isAuthorizedAuthor(
   authorLogin: string,
   authorType: string | undefined,
   authorAssociation: string | undefined,
   policy: AuthorAuthorizationPolicy,
+  context?: AuthorAuthorizationContext,
 ): boolean {
   const normalizedLogin = authorLogin.trim().replace(/^@/, "").toLowerCase();
   const isBot =
@@ -91,9 +99,26 @@ export function isAuthorizedAuthor(
   }
 
   if (
-    policy.allowedUsers.some(
-      (allowed) => allowed.trim().replace(/^@/, "").toLowerCase() === normalizedLogin,
-    )
+    context?.repoOwner &&
+    context.repoOwner.trim().replace(/^@/, "").toLowerCase() === normalizedLogin
+  ) {
+    return true;
+  }
+
+  const authorIdStr =
+    context?.authorId !== undefined && context.authorId !== null
+      ? String(context.authorId).trim()
+      : "";
+
+  if (
+    policy.allowedUsers.some((allowed) => {
+      const trimmed = allowed.trim();
+      if (!trimmed) return false;
+      if (authorIdStr && trimmed === authorIdStr) {
+        return true;
+      }
+      return trimmed.replace(/^@/, "").toLowerCase() === normalizedLogin;
+    })
   ) {
     return true;
   }

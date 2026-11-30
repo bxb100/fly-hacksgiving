@@ -1,6 +1,12 @@
 import path from "node:path";
 
-import { DEFAULT_MAGPIE_GATEWAY_URL } from "../shared/magpie-config.js";
+import {
+  DEFAULT_DEBOUNCE_MS,
+  DEFAULT_MAGPIE_GATEWAY_URL,
+  DEFAULT_TRIAGE_TIMEOUT_MS,
+  type InFlightMode,
+  type TriageApiKind,
+} from "../shared/magpie-config.js";
 import type { AutoPublishMode } from "../shared/protocol.js";
 import { DEFAULT_ASSOCIATIONS } from "../shared/triggers.js";
 
@@ -26,6 +32,12 @@ export interface BotEnv {
   readonly botAllowBots: boolean;
   readonly botAllowedAssociations: readonly string[];
   readonly botAllowedUsers: readonly string[];
+  readonly debounceMs: number;
+  readonly inFlightMode: InFlightMode;
+  readonly triageEnabled: boolean;
+  readonly triageModel: string | undefined;
+  readonly triageApi: TriageApiKind | undefined;
+  readonly triageTimeoutMs: number;
   readonly taskTimeoutSeconds: number;
   readonly railpackRunBuild: boolean;
   readonly concurrency: number;
@@ -84,6 +96,24 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+  const n = Number.parseInt(raw ?? "", 10);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function parseInFlightMode(raw: string | undefined): InFlightMode {
+  const v = raw?.trim().toLowerCase();
+  return v === "steer" ? "steer" : "rerun";
+}
+
+function parseTriageApi(raw: string | undefined): TriageApiKind | undefined {
+  const v = raw?.trim().toLowerCase();
+  if (v === "system-one" || v === "openai-completions" || v === "openai-responses") {
+    return v;
+  }
+  return undefined;
+}
+
 export function resolveSpritesGithubGatewayUrl(
   env: Record<string, string | undefined> = process.env,
 ): string {
@@ -134,6 +164,12 @@ export function loadBotEnv(
     botAllowedAssociations:
       associations.length > 0 ? associations : [...DEFAULT_ASSOCIATIONS],
     botAllowedUsers: parseCsvList(env.BOT_ALLOWED_USERS),
+    debounceMs: parseNonNegativeInt(env.PI_BOT_DEBOUNCE_MS, DEFAULT_DEBOUNCE_MS),
+    inFlightMode: parseInFlightMode(env.PI_BOT_IN_FLIGHT_MODE),
+    triageEnabled: parseBool(env.PI_BOT_TRIAGE_ENABLED, true),
+    triageModel: env.PI_BOT_TRIAGE_MODEL?.trim() || undefined,
+    triageApi: parseTriageApi(env.PI_BOT_TRIAGE_API),
+    triageTimeoutMs: parsePositiveInt(env.PI_BOT_TRIAGE_TIMEOUT_MS, DEFAULT_TRIAGE_TIMEOUT_MS),
     taskTimeoutSeconds: timeout,
     railpackRunBuild: parseBool(env.RAILPACK_RUN_BUILD, false),
     concurrency: parsePositiveInt(env.PI_BOT_CONCURRENCY, 2),

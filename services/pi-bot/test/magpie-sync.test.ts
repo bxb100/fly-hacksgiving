@@ -192,6 +192,12 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
       botAllowBots: false,
       botAllowedAssociations: ["OWNER", "MEMBER", "COLLABORATOR"],
       botAllowedUsers: [],
+      debounceMs: 0,
+      inFlightMode: "rerun",
+      triageEnabled: true,
+      triageModel: undefined,
+      triageApi: undefined,
+      triageTimeoutMs: 15_000,
       taskTimeoutSeconds: 30,
       railpackRunBuild: false,
       concurrency: 1,
@@ -274,7 +280,15 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
     expect(github.comments[0]!.body).toContain("- [ ] <!-- pi-bot:recheck -->");
 
     // 4. Merging onboarding PR activates repo & enqueues refresh_snapshot
-    github.files.set(`main:${MAGPIE_CONFIG_PATH}`, onboardedYaml);
+    const customOnboardedYaml = onboardedYaml + [
+      "allow_users:",
+      "  - 778899",
+      "reply:",
+      "  debounce_ms: 2500",
+      "  in_flight_mode: steer",
+      "",
+    ].join("\n");
+    github.files.set(`main:${MAGPIE_CONFIG_PATH}`, customOnboardedYaml);
     const mergeRes = await syncMgr.handlePullRequestClosed({
       installationId: 1,
       owner: "acme",
@@ -313,6 +327,8 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
     expect(syncCfg.sync.libraryEtag).toBe('"lib-v2"');
     expect(syncCfg.sync.skills).toEqual(["alpha", "beta"]);
     expect(syncCfg.gateway?.token).toBe("sk-magpie-key-sync");
+    expect(syncCfg.allowUsers).toEqual(["778899"]);
+    expect(syncCfg.reply).toEqual({ debounceMs: 2500, inFlightMode: "steer" });
 
     // 7. Merging Sync PR enqueues another refresh_snapshot to update Fly Sprite base checkpoint
     github.files.set(`main:${MAGPIE_CONFIG_PATH}`, syncYaml);

@@ -4,7 +4,7 @@ GitHub App bot service deployed on Fly.io that orchestrates **Fly Sprites**, **G
 
 ## Architecture
 
-1. **Control Plane (`src/server/`)**: Receives signed GitHub App webhooks, checks author permissions, reads `.github/magpie.yaml`, maintains a per-repository serialized SQLite job queue and per-Issue/PR `pi-durable` SQLite files on `/data`, mints & revokes short-lived single-repo GitHub installation tokens via `@octokit/auth-app`, and posts comments/reactions.
+1. **Control Plane (`src/server/`)**: Receives signed GitHub App webhooks, applies programmatic authorization (`repo owner`, `.github/magpie.yaml` `allow_users`, associations) and `/pi` fast-path vs slow-path triage (`POST /v1/systemone` for TypeSafe System One `jev` with Companion Noul + Choice, or `POST /v1/chat/completions` / `POST /v1/responses` with `json_schema` for OpenAI-compatible models), debounces (`2.5s`) and merges consecutive requests, handles in-flight `rerun` or `steer` injection, maintains a per-repository serialized SQLite job queue and per-Issue/PR `pi-durable` SQLite files on `/data`, mints & revokes short-lived single-repo GitHub installation tokens via `@octokit/auth-app`, and posts comments/reactions.
 2. **Sprite Runtime (`src/runner/`, bundled to `dist/runner.mjs`)**: Runs inside each repository's Fly Sprite microVM:
     - Clones, syncs, and pushes via native `git` using transient, single-repo short-lived `GITHUB_TOKEN` credentials (never persisted to `.git/config` or checkpoints), while using `SPRITES_GITHUB_GATEWAY_URL` for REST API reads, branch protection checks, and PR creation.
     - Runs `railpack prepare` and executes the build plan natively on the Sprite before capturing a base checkpoint.
@@ -16,6 +16,21 @@ Add `.github/magpie.yaml` to each repository:
 
 ```yaml
 model: claude-sonnet-4-6
+allow_users:
+  - alice
+  - 123456
+reply:
+  debounce_ms: 2500
+  in_flight_mode: rerun # or "steer"
+  triage:
+    # Option A: TypeSafe System One (POST /v1/systemone)
+    api: system-one
+    model: jev/system-one
+    noul_threshold: 0.5
+    min_confidence: 0.6
+    # Option B: OpenAI-compatible (POST /v1/chat/completions or /v1/responses)
+    # api: openai-responses
+    # model: gpt-5-mini
 ```
 
 ## Development & Verification

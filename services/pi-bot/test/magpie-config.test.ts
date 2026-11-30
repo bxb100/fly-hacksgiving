@@ -4,6 +4,7 @@ import {
   DEFAULT_MAGPIE_GATEWAY_URL,
   DEFAULT_SYNC_INTERVAL_MINUTES,
   inferMagpieApi,
+  inferTriageApi,
   parseMagpieYaml,
   resolveGatewayConfig,
   resolveGatewayToken,
@@ -67,6 +68,95 @@ describe("parseMagpieYaml & serializeMagpieYaml", () => {
     expect(() =>
       parseMagpieYaml("model: claude-sonnet-4-6\nsync:\n  interval_minutes: 0\n"),
     ).toThrow(/positive number/);
+  });
+
+  it("parses and round-trips allow_users and reply debounce/steer/triage settings", () => {
+    const raw = [
+      "model: claude-sonnet-4-6",
+      "allow_users:",
+      "  - Alice",
+      "  - 123456",
+      "reply:",
+      "  debounce_ms: 2500",
+      "  in_flight_mode: steer",
+      "  steer_rules:",
+      "    explicit_trigger_only: true",
+      "    same_actor_only: false",
+      "    max_steers_per_turn: 4",
+      "  triage:",
+      "    enabled: true",
+      "    api: system-one",
+      "    model: jev/system-one",
+      "    timeout_ms: 8000",
+      "    min_confidence: 0.6",
+      "    min_probability: 0.7",
+      "    noul_threshold: 0.55",
+    ].join("\n");
+
+    const parsed = parseMagpieYaml(raw);
+    expect(parsed.allowUsers).toEqual(["Alice", "123456"]);
+    expect(parsed.reply).toEqual({
+      debounceMs: 2500,
+      inFlightMode: "steer",
+      steerRules: {
+        explicitTriggerOnly: true,
+        sameActorOnly: false,
+        maxSteersPerTurn: 4,
+      },
+      triage: {
+        enabled: true,
+        api: "system-one",
+        model: "jev/system-one",
+        timeoutMs: 8000,
+        minConfidence: 0.6,
+        minProbability: 0.7,
+        noulThreshold: 0.55,
+      },
+    });
+
+    const roundTripped = parseMagpieYaml(serializeMagpieYaml(parsed));
+    expect(roundTripped).toEqual(parsed);
+
+    const openaiCfg = parseMagpieYaml(
+      [
+        "model: claude-sonnet-4-6",
+        "reply:",
+        "  triage:",
+        "    api: openai-responses",
+        "    model: gpt-5-mini",
+      ].join("\n"),
+    );
+    expect(openaiCfg.reply?.triage).toEqual({
+      api: "openai-responses",
+      model: "gpt-5-mini",
+    });
+  });
+
+  it("validates allow_users and reply fields strictly", () => {
+    expect(() =>
+      parseMagpieYaml("model: claude-sonnet-4-6\nallow_users: alice\n"),
+    ).toThrow(/allow_users/);
+    expect(() =>
+      parseMagpieYaml("model: claude-sonnet-4-6\nreply:\n  in_flight_mode: invalid\n"),
+    ).toThrow(/in_flight_mode/);
+    expect(() =>
+      parseMagpieYaml("model: claude-sonnet-4-6\nreply:\n  debounce_ms: -1\n"),
+    ).toThrow(/debounce_ms/);
+    expect(() =>
+      parseMagpieYaml("model: claude-sonnet-4-6\nreply:\n  triage:\n    min_confidence: 1.5\n"),
+    ).toThrow(/min_confidence/);
+    expect(() =>
+      parseMagpieYaml(
+        "model: claude-sonnet-4-6\nreply:\n  triage:\n    api: openai-completions\n    model: gpt-4o-mini\n    noul_threshold: 0.5\n",
+      ),
+    ).toThrow(/only apply to `api: system-one`/);
+  });
+
+  it("infers system-one vs openai-completions triage protocol from model name", () => {
+    expect(inferTriageApi("jev/system-one")).toBe("system-one");
+    expect(inferTriageApi("jev-latest")).toBe("system-one");
+    expect(inferTriageApi("typesafe/system-one")).toBe("system-one");
+    expect(inferTriageApi("gpt-4o-mini")).toBe("openai-completions");
   });
 });
 

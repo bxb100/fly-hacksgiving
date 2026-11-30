@@ -1,0 +1,309 @@
+import { describe, expect, it } from "vitest";
+
+import { classifyMessageSlowPath } from "../src/server/triage.js";
+
+describe("classifyMessageSlowPath", () => {
+  const baseInput = {
+    repoFullName: "acme/app",
+    issueNumber: 42,
+    isPullRequest: false,
+    title: "Fix flaky worker",
+    issueBody: "Worker crashes when timeout is too small.",
+    actor: "alice",
+    body: "Can you also update the test timeout?",
+    recentComments: [
+      {
+        actor: "fly-pi-bot[bot]",
+        isBot: true,
+        body: "I increased the worker retry delay.",
+        createdAt: "2026-11-30T09:00:00Z",
+      },
+      {
+        actor: "alice",
+        isBot: false,
+        body: "What about the test timeout?",
+        createdAt: "2026-11-30T09:05:00Z",
+      },
+    ],
+  };
+
+  it("calls TypeSafe System One /v1/systemone with Companion Noul + Choice and parses official answers envelope", async () => {
+    let seenUrl = "";
+    let seenAuth = "";
+    let seenBody: Record<string, unknown> | undefined;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      seenUrl = typeof input === "string" ? input : input.toString();
+      seenAuth = new Headers(init?.headers).get("authorization") ?? "";
+      seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          model: "jev/system-one",
+          answers: {
+            is_bot_relevant: {
+              type: "noul",
+              noul: 0.94,
+            },
+            message_level: {
+              type: "choice",
+              choice: "explicit_request",
+              probabilities: {
+                ignore: 0.02,
+                candidate: 0.08,
+                explicit_request: 0.9,
+              },
+              confidence: 0.88,
+            },
+          },
+          usage: { input_tokens: 120, output_tokens: 18 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const res = await classifyMessageSlowPath(baseInput, {
+      api: "system-one",
+      gatewayUrl: "http://magpie-gateway.flycast",
+      token: "sk-magpie-key-test",
+      model: "jev/system-one",
+      fetchImpl: mockFetch,
+    });
+
+    expect(seenUrl).toBe("http://magpie-gateway.flycast/v1/systemone");
+    expect(seenAuth).toBe("Bearer sk-magpie-key-test");
+    expect(seenBody?.model).toBe("jev/system-one");
+    const questions = seenBody?.questions as Record<string, { type: string }>;
+    expect(questions?.is_bot_relevant?.type).toBe("noul");
+    expect(questions?.message_level?.type).toBe("choice");
+    const state = seenBody?.state as Record<string, unknown>;
+    expect(state?.issue_body).toBe("Worker crashes when timeout is too small.");
+    expect(state?.recent_thread_comments).toHaveLength(2);
+    expect(seenBody?.messages).toBeUndefined();
+    expect(res).toEqual({
+      level: "explicit_request",
+      rawChoice: "explicit_request",
+      confidence: 0.88,
+      probability: 0.9,
+      noulProbability: 0.94,
+      api: "system-one",
+      model: "jev/system-one",
+    });
+  });
+
+  it("gates System One Choice with Companion Noul, minConfidence, and minProbability", async () => {
+    const lowNoulFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          model: "jev-latest",
+          answers: {
+            is_bot_relevant: { type: "noul", noul: 0.12 },
+            message_level: {
+              type: "choice",
+              choice: "explicit_request",
+              probabilities: { ignore: 0.1, candidate: 0.1, explicit_request: 0.8 },
+              confidence: 0.85,
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    const resNoul = await classifyMessageSlowPath(baseInput, {
+      api: "system-one",
+      gatewayUrl: "http://magpie-gateway.flycast/v1",
+      token: "sk-magpie-key-test",
+      model: "jev-latest",
+      noulThreshold: 0.5,
+      fetchImpl: lowNoulFetch,
+    });
+    expect(resNoul.level).toBe("ignore");
+    expect(resNoul.noulProbability).toBe(0.12);
+    expect(resNoul.reason).toContain("triage_noul_below_threshold");
+
+    const lowConfFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          model: "jev-latest",
+          answers: {
+            is_bot_relevant: { type: "noul", noul: 0.92 },
+            message_level: {
+              type: "choice",
+              choice: "explicit_request",
+              probabilities: { ignore: 0.2, candidate: 0.2, explicit_request: 0.6 },
+              confidence: 0.41,
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    const resConf = await classifyMessageSlowPath(baseInput, {
+      api: "system-one",
+      gatewayUrl: "http://magpie-gateway.flycast/v1",
+      token: "sk-magpie-key-test",
+      model: "jev-latest",
+      minConfidence: 0.7,
+      fetchImpl: lowConfFetch,
+    });
+    expect(resConf.level).toBe("ignore");
+    expect(resConf.rawChoice).toBe("explicit_request");
+    expect(resConf.reason).toContain("triage_low_confidence");
+
+    const lowProbFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          model: "jev-latest",
+          answers: {
+            is_bot_relevant: { type: "noul", noul: 0.9 },
+            message_level: {
+              type: "choice",
+              choice: "explicit_request",
+              probabilities: { ignore: 0.25, candidate: 0.3, explicit_request: 0.45 },
+              confidence: 0.85,
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    const resProb = await classifyMessageSlowPath(baseInput, {
+      api: "system-one",
+      gatewayUrl: "http://magpie-gateway.flycast",
+      token: "sk-magpie-key-test",
+      model: "jev-latest",
+      minProbability: 0.6,
+      fetchImpl: lowProbFetch,
+    });
+    expect(resProb.level).toBe("ignore");
+    expect(resProb.rawChoice).toBe("explicit_request");
+    expect(resProb.reason).toContain("triage_low_probability");
+  });
+
+  it("calls OpenAI Chat Completions /v1/chat/completions with json_schema and falls back to json_object on 400", async () => {
+    const seenBodies: Array<Record<string, unknown>> = [];
+    let callCount = 0;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      callCount += 1;
+      const url = typeof input === "string" ? input : input.toString();
+      expect(url).toBe("http://magpie-gateway.flycast/v1/chat/completions");
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      seenBodies.push(body);
+      expect(body.questions).toBeUndefined();
+      expect(body.state).toBeUndefined();
+
+      if (callCount === 1) {
+        return new Response("json_schema unsupported", { status: 400 });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: '{"level":"candidate","reason":"provides extra logs"}',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const res = await classifyMessageSlowPath(
+      { ...baseInput, body: "FYI here are the CI logs from earlier." },
+      {
+        gatewayUrl: "http://magpie-gateway.flycast",
+        token: "sk-magpie-key-test",
+        model: "gpt-4o-mini",
+        fetchImpl: mockFetch,
+      },
+    );
+
+    expect(seenBodies).toHaveLength(2);
+    expect((seenBodies[0]?.response_format as { type: string })?.type).toBe("json_schema");
+    expect((seenBodies[1]?.response_format as { type: string })?.type).toBe("json_object");
+    expect(res).toEqual({
+      level: "candidate",
+      reason: "provides extra logs",
+      api: "openai-completions",
+      model: "gpt-4o-mini",
+    });
+  });
+
+  it("calls OpenAI Responses /v1/responses with text.format json_schema and parses output_text", async () => {
+    let seenUrl = "";
+    let seenBody: Record<string, unknown> | undefined;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      seenUrl = typeof input === "string" ? input : input.toString();
+      seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          output_text: '{"level":"explicit_request","reason":"asks bot to fix timeout"}',
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const res = await classifyMessageSlowPath(baseInput, {
+      api: "openai-responses",
+      gatewayUrl: "http://magpie-gateway.flycast",
+      token: "sk-magpie-key-test",
+      model: "gpt-5-mini",
+      fetchImpl: mockFetch,
+    });
+
+    expect(seenUrl).toBe("http://magpie-gateway.flycast/v1/responses");
+    expect((seenBody?.text as { format?: { type?: string } })?.format?.type).toBe("json_schema");
+    expect(seenBody?.questions).toBeUndefined();
+    expect(seenBody?.messages).toBeUndefined();
+    expect(res).toEqual({
+      level: "explicit_request",
+      reason: "asks bot to fix timeout",
+      api: "openai-responses",
+      model: "gpt-5-mini",
+    });
+  });
+
+  it("fails closed to ignore on HTTP errors, network throws, missing answers, or invalid choices", async () => {
+    const httpErrFetch: typeof fetch = async () => new Response("boom", { status: 500 });
+    const resHttp = await classifyMessageSlowPath(baseInput, {
+      gatewayUrl: "http://magpie-gateway.flycast",
+      token: "sk-magpie-key-test",
+      model: "jev/system-one",
+      fetchImpl: httpErrFetch,
+    });
+    expect(resHttp.level).toBe("ignore");
+
+    const invalidChoiceFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          model: "jev/system-one",
+          answers: {
+            is_bot_relevant: { type: "noul", noul: 0.9 },
+            message_level: { type: "choice", choice: "unknown_label" },
+          },
+        }),
+        { status: 200 },
+      );
+    const resInvalid = await classifyMessageSlowPath(baseInput, {
+      gatewayUrl: "http://magpie-gateway.flycast",
+      token: "sk-magpie-key-test",
+      model: "jev/system-one",
+      fetchImpl: invalidChoiceFetch,
+    });
+    expect(resInvalid.level).toBe("ignore");
+
+    const throwFetch: typeof fetch = async () => {
+      throw new Error("Bearer sk-magpie-key-secret connection refused");
+    };
+    const resThrow = await classifyMessageSlowPath(baseInput, {
+      gatewayUrl: "http://magpie-gateway.flycast",
+      token: "sk-magpie-key-test",
+      model: "gpt-4o-mini",
+      fetchImpl: throwFetch,
+    });
+    expect(resThrow.level).toBe("ignore");
+    expect(resThrow.reason).not.toContain("sk-magpie-key-secret");
+  });
+});

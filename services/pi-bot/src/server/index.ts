@@ -7,7 +7,7 @@ import { GitHubAppClient } from "./github-app.js";
 import { MagpieSyncManager } from "./magpie-sync.js";
 import { JobOrchestrator } from "./orchestrator.js";
 import { FlySpriteBackend } from "./sprites.js";
-import { createWebhookServer } from "./webhook.js";
+import { createWebhookServer, waitForPendingTriage } from "./webhook.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_RUNNER_PATH = path.resolve(__dirname, "../runner.mjs");
@@ -51,6 +51,7 @@ async function main(): Promise<void> {
     console.log(`[pi-bot] Received ${signal}, shutting down gracefully...`);
     magpieSync.stopScheduler();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await waitForPendingTriage(server);
     await orchestrator.stop();
     db.close();
     process.exit(0);

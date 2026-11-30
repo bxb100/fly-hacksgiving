@@ -519,6 +519,8 @@ export class MagpieSyncManager {
     const nextConfig: MagpieRepoConfig = {
       ...(currentConfig.gateway ? { gateway: currentConfig.gateway } : {}),
       model: currentConfig.model,
+      ...(currentConfig.allowUsers ? { allowUsers: currentConfig.allowUsers } : {}),
+      ...(currentConfig.reply ? { reply: currentConfig.reply } : {}),
       sync: {
         intervalMinutes: currentConfig.sync.intervalMinutes,
         ...(nextEtag ? { libraryEtag: nextEtag } : {}),

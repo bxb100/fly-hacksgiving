@@ -75,3 +75,16 @@ Fly Sprites run as Firecracker microVMs without requiring a Docker daemon:
     - Work branches for Issues (`pi-bot/issue-<n>`) are resolved and synced on follow-up runs so commits remain fast-forwardable; publishing to the default branch, protected branches, or outside the allowed work branch is rejected in both the tool and `GitHubConnectorClient`.
     - Repository instruction files (`AGENTS*.md`, `CLAUDE.md`) are loaded strictly from the trusted default-branch snapshot before syncing target PR/branch files, and all GitHub/repo inputs are wrapped in `<untrusted_content>` delimiters.
     - Materialization and incremental sync inspect tarball listings and check parent directories via `lstat` (`O_NOFOLLOW` semantics) to block symlink traversal out of `/workspace/repo`.
+
+## 6. Message Routing, System One vs OpenAI Triage, Debounce & In-Flight Steering
+
+1. **Sequential Programmatic Policy**:
+    - Webhook messages are checked in strict order: `deliveryId` deduplication -> authorization (`repo.owner`, `.github/magpie.yaml` `allow_users` by login or numeric user ID, `BOT_ALLOWED_USERS`, `BOT_ALLOWED_ASSOCIATIONS`, bot gate) -> `/pi` trigger fast path (`explicit_request`) -> prior `/pi`-handled thread check (`threads` / `jobs` / `thread_messages`).
+    - Non-trigger messages on untriggered threads or when triage is unconfigured/disabled default to `ignore`.
+2. **Protocol-Separated Slow-Path Triage (`src/server/triage.ts`)**:
+    - **TypeSafe System One (`api: system-one`, `POST /v1/systemone`)**: Sends `{ model, state, questions }` using the Companion Noul + Choice pattern (`is_bot_relevant` Noul + `message_level` Choice) and reads `{ model, answers, usage }`. Routing gates on calibrated probabilities (`noul_threshold`, `min_confidence`, `min_probability`).
+    - **OpenAI-Compatible (`api: openai-completions` -> `POST /v1/chat/completions`, `api: openai-responses` -> `POST /v1/responses`)**: Sends conversational prompt text with strict `json_schema` structured outputs (with `json_object` fallback on Chat Completions HTTP 400), returning `{ level, reason }`.
+    - `candidate` classifications are persisted silently in `thread_messages` (`status='buffered'`) without reactions and merged into the next `explicit_request` prompt; failures fail closed to `ignore`.
+3. **2.5s Wake Debounce & In-Flight Rerun / Steering**:
+    - `jobs.run_after` persists the debounce window (`reply.debounce_ms`, default `2500` ms) in SQLite, merging rapid `explicit_request` messages into a single turn (`Requests (Merged Turn)`).
+    - Messages arriving during an active `running` turn either accumulate into a follow-up debounced rerun (`in_flight_mode: rerun`) or are written to `/var/lib/pi-bot/steer/*.json` (`in_flight_mode: steer`, subject to `steer_rules`). Inside the Sprite, `runner.mjs` submits them via `pi-durable` with `whenBusy: "steer", whenIdle: "reject"`; any rejected or capped messages fall back automatically to a follow-up rerun.

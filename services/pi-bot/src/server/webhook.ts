@@ -1,5 +1,12 @@
 import http from "node:http";
 
+import {
+  inferTriageApi,
+  MAGPIE_CONFIG_PATH,
+  type MagpieRepoConfig,
+  parseMagpieYaml,
+  resolveGatewayToken,
+} from "../shared/magpie-config.js";
 import { extractMentionPrompt, isAuthorizedAuthor } from "../shared/triggers.js";
 import type { ControlDb, MentionJobPayload } from "./db.js";
 import type { BotEnv } from "./env.js";
@@ -9,9 +16,14 @@ import {
   verifyWebhookSignature,
 } from "./github-app.js";
 import { type MagpieSyncManager, RECHECK_MARKER } from "./magpie-sync.js";
-import type { JobOrchestrator } from "./orchestrator.js";
+import type {
+  ExplicitRequestDispatchResult,
+  JobOrchestrator,
+} from "./orchestrator.js";
+import { classifyMessageSlowPath } from "./triage.js";
 
 interface WebhookUser {
+  readonly id?: number;
   readonly login: string;
   readonly type?: string;
 }
@@ -93,102 +105,88 @@ export type WebhookEvaluation =
   | { readonly kind: "job"; readonly job: MentionJobPayload }
   | { readonly kind: "ignored"; readonly reason: string };
 
+export interface ExtractedWebhookMessage {
+  readonly deliveryId: string;
+  readonly installationId: number;
+  readonly repo: WebhookRepo;
+  readonly defaultBranch: string;
+  readonly issueNumber: number;
+  readonly isPullRequest: boolean;
+  readonly title: string;
+  readonly issueBody: string;
+  readonly actor: string;
+  readonly actorId?: number;
+  readonly actorType?: string;
+  readonly actorAssociation?: string;
+  readonly rawBody: string;
+  readonly triggerItemType: "issue" | "issue_comment" | "pr_review_comment";
+  readonly triggerCommentId?: number;
+  readonly reviewCommentPath?: string;
+  readonly reviewCommentLine?: number;
+  readonly reviewCommentDiffHunk?: string;
+}
+
 function unauthorizedReason(user: WebhookUser, authorAssociation: string | undefined): string {
   return `unauthorized_author (user=${user.login}, type=${user.type ?? "unknown"}, assoc=${authorAssociation ?? "NONE"})`;
 }
 
-export function evaluateWebhookJob(
+export function extractWebhookMessage(
   eventName: string,
   deliveryId: string,
   payload: WebhookPayload,
-  env: BotEnv,
-): WebhookEvaluation {
+): { readonly kind: "message"; readonly message: ExtractedWebhookMessage } | { readonly kind: "ignored"; readonly reason: string } {
   const installationId = payload.installation?.id;
   const repo = payload.repository;
   if (!installationId || !repo) {
     return { kind: "ignored", reason: "missing_installation_or_repository" };
   }
-
-  const authPolicy = {
-    allowedAssociations: env.botAllowedAssociations,
-    allowedUsers: env.botAllowedUsers,
-    allowBots: env.botAllowBots,
-  };
+  const defaultBranch = repo.default_branch ?? "main";
 
   if (eventName === "issues" && payload.action === "opened" && payload.issue) {
-    const prompt = extractMentionPrompt(payload.issue.body, env.botTrigger);
-    if (!prompt) {
-      return { kind: "ignored", reason: `trigger_not_matched (expected=${env.botTrigger})` };
-    }
-    if (
-      !isAuthorizedAuthor(
-        payload.issue.user.login,
-        payload.issue.user.type,
-        payload.issue.author_association,
-        authPolicy,
-      )
-    ) {
-      return {
-        kind: "ignored",
-        reason: unauthorizedReason(payload.issue.user, payload.issue.author_association),
-      };
-    }
     return {
-      kind: "job",
-      job: {
-        kind: "mention",
+      kind: "message",
+      message: {
         deliveryId,
         installationId,
-        owner: repo.owner.login,
-        repo: repo.name,
-        repoFullName: repo.full_name,
+        repo,
+        defaultBranch,
         issueNumber: payload.issue.number,
         isPullRequest: Boolean(payload.issue.pull_request),
         title: payload.issue.title,
         issueBody: payload.issue.body ?? "",
         actor: payload.issue.user.login,
-        userPrompt: prompt,
+        ...(payload.issue.user.id !== undefined ? { actorId: payload.issue.user.id } : {}),
+        ...(payload.issue.user.type ? { actorType: payload.issue.user.type } : {}),
+        ...(payload.issue.author_association
+          ? { actorAssociation: payload.issue.author_association }
+          : {}),
+        rawBody: payload.issue.body ?? "",
         triggerItemType: "issue",
       },
     };
   }
 
   if (eventName === "pull_request" && payload.action === "opened" && payload.pull_request) {
-    const prompt = extractMentionPrompt(payload.pull_request.body, env.botTrigger);
-    if (!prompt) {
-      return { kind: "ignored", reason: `trigger_not_matched (expected=${env.botTrigger})` };
-    }
-    if (
-      !isAuthorizedAuthor(
-        payload.pull_request.user.login,
-        payload.pull_request.user.type,
-        payload.pull_request.author_association,
-        authPolicy,
-      )
-    ) {
-      return {
-        kind: "ignored",
-        reason: unauthorizedReason(
-          payload.pull_request.user,
-          payload.pull_request.author_association,
-        ),
-      };
-    }
     return {
-      kind: "job",
-      job: {
-        kind: "mention",
+      kind: "message",
+      message: {
         deliveryId,
         installationId,
-        owner: repo.owner.login,
-        repo: repo.name,
-        repoFullName: repo.full_name,
+        repo,
+        defaultBranch,
         issueNumber: payload.pull_request.number,
         isPullRequest: true,
         title: payload.pull_request.title,
         issueBody: payload.pull_request.body ?? "",
         actor: payload.pull_request.user.login,
-        userPrompt: prompt,
+        ...(payload.pull_request.user.id !== undefined
+          ? { actorId: payload.pull_request.user.id }
+          : {}),
+        ...(payload.pull_request.user.type ? { actorType: payload.pull_request.user.type } : {}),
+        ...(payload.pull_request.author_association
+          ? { actorAssociation: payload.pull_request.author_association }
+          : {}),
+        rawBody: payload.pull_request.body ?? "",
         triggerItemType: "issue",
       },
     };
@@ -200,38 +198,24 @@ export function evaluateWebhookJob(
     payload.issue &&
     payload.comment
   ) {
-    const prompt = extractMentionPrompt(payload.comment.body, env.botTrigger);
-    if (!prompt) {
-      return { kind: "ignored", reason: `trigger_not_matched (expected=${env.botTrigger})` };
-    }
-    if (
-      !isAuthorizedAuthor(
-        payload.comment.user.login,
-        payload.comment.user.type,
-        payload.comment.author_association,
-        authPolicy,
-      )
-    ) {
-      return {
-        kind: "ignored",
-        reason: unauthorizedReason(payload.comment.user, payload.comment.author_association),
-      };
-    }
     return {
-      kind: "job",
-      job: {
-        kind: "mention",
+      kind: "message",
+      message: {
         deliveryId,
         installationId,
-        owner: repo.owner.login,
-        repo: repo.name,
-        repoFullName: repo.full_name,
+        repo,
+        defaultBranch,
         issueNumber: payload.issue.number,
         isPullRequest: Boolean(payload.issue.pull_request),
         title: payload.issue.title,
         issueBody: payload.issue.body ?? "",
         actor: payload.comment.user.login,
-        userPrompt: prompt,
+        ...(payload.comment.user.id !== undefined ? { actorId: payload.comment.user.id } : {}),
+        ...(payload.comment.user.type ? { actorType: payload.comment.user.type } : {}),
+        ...(payload.comment.author_association
+          ? { actorAssociation: payload.comment.author_association }
+          : {}),
+        rawBody: payload.comment.body ?? "",
         triggerItemType: "issue_comment",
         triggerCommentId: payload.comment.id,
       },
@@ -244,39 +228,25 @@ export function evaluateWebhookJob(
     payload.pull_request &&
     payload.comment
   ) {
-    const prompt = extractMentionPrompt(payload.comment.body, env.botTrigger);
-    if (!prompt) {
-      return { kind: "ignored", reason: `trigger_not_matched (expected=${env.botTrigger})` };
-    }
-    if (
-      !isAuthorizedAuthor(
-        payload.comment.user.login,
-        payload.comment.user.type,
-        payload.comment.author_association,
-        authPolicy,
-      )
-    ) {
-      return {
-        kind: "ignored",
-        reason: unauthorizedReason(payload.comment.user, payload.comment.author_association),
-      };
-    }
     const line = payload.comment.line ?? payload.comment.original_line;
     return {
-      kind: "job",
-      job: {
-        kind: "mention",
+      kind: "message",
+      message: {
         deliveryId,
         installationId,
-        owner: repo.owner.login,
-        repo: repo.name,
-        repoFullName: repo.full_name,
+        repo,
+        defaultBranch,
         issueNumber: payload.pull_request.number,
         isPullRequest: true,
         title: payload.pull_request.title,
         issueBody: payload.pull_request.body ?? "",
         actor: payload.comment.user.login,
-        userPrompt: prompt,
+        ...(payload.comment.user.id !== undefined ? { actorId: payload.comment.user.id } : {}),
+        ...(payload.comment.user.type ? { actorType: payload.comment.user.type } : {}),
+        ...(payload.comment.author_association
+          ? { actorAssociation: payload.comment.author_association }
+          : {}),
+        rawBody: payload.comment.body ?? "",
         triggerItemType: "pr_review_comment",
         triggerCommentId: payload.comment.id,
         ...(payload.comment.path ? { reviewCommentPath: payload.comment.path } : {}),
@@ -294,6 +264,76 @@ export function evaluateWebhookJob(
   };
 }
 
+function messageToJobPayload(
+  msg: ExtractedWebhookMessage,
+  userPrompt: string,
+  viaTrigger: boolean,
+): MentionJobPayload {
+  return {
+    kind: "mention",
+    deliveryId: msg.deliveryId,
+    installationId: msg.installationId,
+    owner: msg.repo.owner.login,
+    repo: msg.repo.name,
+    repoFullName: msg.repo.full_name,
+    issueNumber: msg.issueNumber,
+    isPullRequest: msg.isPullRequest,
+    title: msg.title,
+    issueBody: msg.issueBody,
+    actor: msg.actor,
+    ...(msg.actorId !== undefined ? { actorId: msg.actorId } : {}),
+    userPrompt,
+    viaTrigger,
+    triggerItemType: msg.triggerItemType,
+    ...(msg.triggerCommentId !== undefined ? { triggerCommentId: msg.triggerCommentId } : {}),
+    ...(msg.reviewCommentPath ? { reviewCommentPath: msg.reviewCommentPath } : {}),
+    ...(msg.reviewCommentLine !== undefined ? { reviewCommentLine: msg.reviewCommentLine } : {}),
+    ...(msg.reviewCommentDiffHunk
+      ? { reviewCommentDiffHunk: msg.reviewCommentDiffHunk }
+      : {}),
+  };
+}
+
+export function evaluateWebhookJob(
+  eventName: string,
+  deliveryId: string,
+  payload: WebhookPayload,
+  env: BotEnv,
+): WebhookEvaluation {
+  const extracted = extractWebhookMessage(eventName, deliveryId, payload);
+  if (extracted.kind === "ignored") {
+    return extracted;
+  }
+  const msg = extracted.message;
+  const authPolicy = {
+    allowedAssociations: env.botAllowedAssociations,
+    allowedUsers: env.botAllowedUsers,
+    allowBots: env.botAllowBots,
+  };
+
+  if (
+    !isAuthorizedAuthor(msg.actor, msg.actorType, msg.actorAssociation, authPolicy, {
+      ...(msg.actorId !== undefined ? { authorId: msg.actorId } : {}),
+      repoOwner: msg.repo.owner.login,
+    })
+  ) {
+    return {
+      kind: "ignored",
+      reason: `unauthorized_author (user=${msg.actor}, type=${msg.actorType ?? "unknown"}, assoc=${msg.actorAssociation ?? "NONE"})`,
+    };
+  }
+
+  const prompt = extractMentionPrompt(msg.rawBody, env.botTrigger);
+  if (!prompt) {
+    return { kind: "ignored", reason: `trigger_not_matched (expected=${env.botTrigger})` };
+  }
+
+  return {
+    kind: "job",
+    job: messageToJobPayload(msg, prompt, true),
+  };
+}
+
 export function extractJobFromWebhook(
   eventName: string,
   deliveryId: string,
@@ -304,17 +344,129 @@ export function extractJobFromWebhook(
   return evaluation.kind === "job" ? evaluation.job : null;
 }
 
+const pendingTriageMap = new WeakMap<http.Server, Set<Promise<void>>>();
+
+export async function waitForPendingTriage(server: http.Server): Promise<void> {
+  const pending = pendingTriageMap.get(server);
+  if (!pending || pending.size === 0) return;
+  await Promise.allSettled([...pending]);
+}
+
+const CONFIG_CACHE_TTL_MS = 30_000;
+
 export function createWebhookServer(deps: {
   readonly env: BotEnv;
   readonly db: ControlDb;
   readonly orchestrator: JobOrchestrator;
-  readonly github?: Pick<GitHubAppClient, "addReaction" | "deleteReaction">;
+  readonly github?: Partial<
+    Pick<
+      GitHubAppClient,
+      "addReaction" | "deleteReaction" | "getFileContent" | "listRecentIssueComments"
+    >
+  >;
   readonly magpieSync?: MagpieSyncManager;
+  readonly fetchImpl?: typeof fetch;
+  readonly classifyMessage?: typeof classifyMessageSlowPath;
   readonly log?: (message: string) => void;
 }): http.Server {
   const log = deps.log ?? ((msg: string) => console.log(msg));
+  const classify = deps.classifyMessage ?? classifyMessageSlowPath;
+  const repoConfigCache = new Map<
+    string,
+    { readonly config: MagpieRepoConfig | undefined; readonly expiresAt: number }
+  >();
+  const pendingTriage = new Set<Promise<void>>();
 
-  return http.createServer(async (req, res) => {
+  const loadRepoConfig = async (
+    installationId: number,
+    repo: WebhookRepo,
+    defaultBranch: string,
+  ): Promise<MagpieRepoConfig | undefined> => {
+    if (typeof deps.github?.getFileContent !== "function") {
+      return undefined;
+    }
+    const cacheKey = `${repo.full_name.toLowerCase()}@${defaultBranch}`;
+    const cached = repoConfigCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.config;
+    }
+    try {
+      const raw = await deps.github.getFileContent(
+        installationId,
+        repo.owner.login,
+        repo.name,
+        MAGPIE_CONFIG_PATH,
+        defaultBranch,
+      );
+      const parsed = raw !== null ? parseMagpieYaml(raw) : undefined;
+      repoConfigCache.set(cacheKey, {
+        config: parsed,
+        expiresAt: Date.now() + CONFIG_CACHE_TTL_MS,
+      });
+      return parsed;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const dispatchExplicit = async (
+    jobPayload: MentionJobPayload,
+    repoConfig: MagpieRepoConfig | undefined,
+    rawBody: string,
+  ): Promise<ExplicitRequestDispatchResult> => {
+    const maybeOrchestrator = deps.orchestrator as unknown as {
+      handleExplicitRequest?: (
+        payload: MentionJobPayload,
+        options?: { readonly repoConfig?: MagpieRepoConfig; readonly rawBody?: string },
+      ) => Promise<ExplicitRequestDispatchResult>;
+      kick: () => void;
+    };
+    if (typeof maybeOrchestrator.handleExplicitRequest === "function") {
+      return await maybeOrchestrator.handleExplicitRequest(jobPayload, {
+        ...(repoConfig ? { repoConfig } : {}),
+        rawBody,
+      });
+    }
+    deps.db.insertThreadMessage({
+      payload: jobPayload,
+      rawBody,
+      level: "explicit_request",
+      status: "pending",
+    });
+    const debounceMs = repoConfig?.reply?.debounceMs ?? deps.env.debounceMs;
+    const queued = deps.db.upsertOrMergeMentionJob(jobPayload, { debounceMs });
+    if (queued.enqueued) {
+      maybeOrchestrator.kick();
+    }
+    return {
+      enqueued: queued.enqueued,
+      merged: queued.merged,
+      steered: false,
+      jobId: queued.id,
+    };
+  };
+
+  const addEyesBestEffort = async (
+    job: MentionJobPayload,
+    eventLabel: string,
+    deliveryId: string,
+    targetLabel: string,
+  ): Promise<number | undefined> => {
+    if (typeof deps.github?.addReaction !== "function") {
+      return undefined;
+    }
+    return await deps.github
+      .addReaction(job.installationId, job.owner, job.repo, reactionTargetOf(job), "eyes")
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(
+          `[pi-bot] webhook reaction warning: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} error=${msg}`,
+        );
+        return undefined;
+      });
+  };
+
+  const server = http.createServer(async (req, res) => {
     const method = req.method ?? "GET";
     const urlPath = (req.url ?? "/").split("?")[0];
 
@@ -369,21 +521,25 @@ export function createWebhookServer(deps: {
 
       const repoLabel = payload.repository?.full_name ?? "unknown";
       const actionLabel = payload.action ? `.${payload.action}` : "";
+      const eventLabel = `${eventName}${actionLabel}`;
       const issueNum = payload.issue?.number ?? payload.pull_request?.number;
       const targetLabel = issueNum !== undefined ? `${repoLabel}#${issueNum}` : repoLabel;
 
       // 1. Default-branch push: trigger Renovate-style onboarding PR if `.github/magpie.yaml` is missing.
       if (eventName === "push" && payload.repository && payload.installation?.id) {
         const defaultBranch = payload.repository.default_branch ?? "main";
-        if (payload.ref === `refs/heads/${defaultBranch}` && deps.magpieSync) {
-          void deps.magpieSync
-            .handleDefaultBranchPush({
-              installationId: payload.installation.id,
-              owner: payload.repository.owner.login,
-              repo: payload.repository.name,
-              defaultBranch,
-            })
-            .catch((err) => console.error("[pi-bot] onboarding push error:", err));
+        if (payload.ref === `refs/heads/${defaultBranch}`) {
+          repoConfigCache.delete(`${payload.repository.full_name.toLowerCase()}@${defaultBranch}`);
+          if (deps.magpieSync) {
+            void deps.magpieSync
+              .handleDefaultBranchPush({
+                installationId: payload.installation.id,
+                owner: payload.repository.owner.login,
+                repo: payload.repository.name,
+                defaultBranch,
+              })
+              .catch((err) => console.error("[pi-bot] onboarding push error:", err));
+          }
         }
         log(
           `[pi-bot] webhook accepted: event=push delivery=${deliveryId} repo=${repoLabel} ref=${payload.ref ?? "unknown"}`,
@@ -402,6 +558,9 @@ export function createWebhookServer(deps: {
         deps.magpieSync
       ) {
         const defaultBranch = payload.repository.default_branch ?? "main";
+        if (payload.pull_request.merged === true) {
+          repoConfigCache.delete(`${payload.repository.full_name.toLowerCase()}@${defaultBranch}`);
+        }
         void deps.magpieSync
           .handlePullRequestClosed({
             installationId: payload.installation.id,
@@ -454,76 +613,289 @@ export function createWebhookServer(deps: {
         return;
       }
 
-      const evaluation = evaluateWebhookJob(eventName, deliveryId, payload, deps.env);
-      if (evaluation.kind === "ignored") {
+      // 4. Extract actionable message event.
+      const extracted = extractWebhookMessage(eventName, deliveryId, payload);
+      if (extracted.kind === "ignored") {
         log(
-          `[pi-bot] webhook ignored: event=${eventName}${actionLabel} delivery=${deliveryId} target=${targetLabel} reason=${evaluation.reason}`,
+          `[pi-bot] webhook ignored: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} reason=${extracted.reason}`,
         );
         writeJson(res, 200, { ignored: true });
         return;
       }
 
-      const job = evaluation.job;
-      if (deps.db.countQueuedForRepo(job.repoFullName) >= deps.env.queueMaxPerRepo) {
-        log(
-          `[pi-bot] webhook rejected: status=429 event=${eventName}${actionLabel} delivery=${deliveryId} target=${targetLabel} reason=queue_limit_reached`,
-        );
-        writeJson(res, 429, { error: "Repository job queue limit reached" });
-        return;
-      }
+      const msg = extracted.message;
 
-      if (deps.db.hasJobByDeliveryId(job.deliveryId)) {
+      // 5. Redelivery deduplication.
+      if (deps.db.hasDeliveryId(msg.deliveryId)) {
         log(
-          `[pi-bot] webhook accepted: event=${eventName}${actionLabel} delivery=${deliveryId} target=${targetLabel} actor=${job.actor} enqueued=false jobId=none`,
+          `[pi-bot] webhook accepted: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} actor=${msg.actor} enqueued=false jobId=none`,
         );
         writeJson(res, 202, { accepted: true, enqueued: false });
         return;
       }
 
-      const eyesReactionId = deps.github
-        ? await deps.github
-            .addReaction(job.installationId, job.owner, job.repo, reactionTargetOf(job), "eyes")
-            .catch((err) => {
-              const msg = err instanceof Error ? err.message : String(err);
-              log(
-                `[pi-bot] webhook reaction warning: event=${eventName}${actionLabel} delivery=${deliveryId} target=${targetLabel} error=${msg}`,
-              );
-              return undefined;
-            })
-        : undefined;
-
-      const jobToEnqueue: MentionJobPayload =
-        eyesReactionId !== undefined ? { ...job, eyesReactionId } : job;
-
-      const enqueued = deps.db.enqueueJob(jobToEnqueue);
-      if (enqueued.enqueued) {
-        const superseded = deps.db.supersedeQueuedForIssue(
-          job.repoFullName,
-          job.issueNumber,
-          job.deliveryId,
+      // 6. Programmatic policy step 1: repo owner / allow_users / associations authorization.
+      const repoConfig = await loadRepoConfig(msg.installationId, msg.repo, msg.defaultBranch);
+      const mergedAllowedUsers = [
+        ...deps.env.botAllowedUsers,
+        ...(repoConfig?.allowUsers ?? []),
+      ];
+      if (
+        !isAuthorizedAuthor(
+          msg.actor,
+          msg.actorType,
+          msg.actorAssociation,
+          {
+            allowedAssociations: deps.env.botAllowedAssociations,
+            allowedUsers: mergedAllowedUsers,
+            allowBots: deps.env.botAllowBots,
+          },
+          {
+            ...(msg.actorId !== undefined ? { authorId: msg.actorId } : {}),
+            repoOwner: msg.repo.owner.login,
+          },
+        )
+      ) {
+        log(
+          `[pi-bot] webhook ignored: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} reason=unauthorized_author (user=${msg.actor}, type=${msg.actorType ?? "unknown"}, assoc=${msg.actorAssociation ?? "NONE"})`,
         );
-        for (const oldJob of superseded) {
-          if (oldJob.eyesReactionId !== undefined) {
-            void deps.github
-              ?.deleteReaction(
-                oldJob.installationId,
-                oldJob.owner,
-                oldJob.repo,
-                reactionTargetOf(oldJob),
-                oldJob.eyesReactionId,
-              )
-              .catch(() => undefined);
-          }
-        }
-        deps.orchestrator.kick();
+        writeJson(res, 200, { ignored: true });
+        return;
       }
-      log(
-        `[pi-bot] webhook accepted: event=${eventName}${actionLabel} delivery=${deliveryId} target=${targetLabel} actor=${job.actor} enqueued=${enqueued.enqueued} jobId=${enqueued.id ?? "none"} eyesReactionId=${eyesReactionId ?? "none"}`,
-      );
-      writeJson(res, 202, { accepted: true, enqueued: enqueued.enqueued, jobId: enqueued.id });
+
+      // 7. Programmatic policy step 2: explicit `/pi` trigger fast path.
+      const explicitPrompt = extractMentionPrompt(msg.rawBody, deps.env.botTrigger);
+      if (explicitPrompt !== null) {
+        const hasQueuedIssueJob =
+          deps.db.findQueuedMentionJobForIssue(msg.repo.full_name, msg.issueNumber) !==
+          undefined;
+        if (
+          !hasQueuedIssueJob &&
+          deps.db.countQueuedForRepo(msg.repo.full_name) >= deps.env.queueMaxPerRepo
+        ) {
+          log(
+            `[pi-bot] webhook rejected: status=429 event=${eventLabel} delivery=${deliveryId} target=${targetLabel} reason=queue_limit_reached`,
+          );
+          writeJson(res, 429, { error: "Repository job queue limit reached" });
+          return;
+        }
+
+        const baseJob = messageToJobPayload(msg, explicitPrompt, true);
+        const eyesReactionId = await addEyesBestEffort(
+          baseJob,
+          eventLabel,
+          deliveryId,
+          targetLabel,
+        );
+        const jobToDispatch: MentionJobPayload =
+          eyesReactionId !== undefined ? { ...baseJob, eyesReactionId } : baseJob;
+
+        const dispatch = await dispatchExplicit(jobToDispatch, repoConfig, msg.rawBody);
+        log(
+          `[pi-bot] webhook accepted: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} actor=${msg.actor} enqueued=${dispatch.enqueued} merged=${dispatch.merged} steered=${dispatch.steered} jobId=${dispatch.jobId ?? "none"} eyesReactionId=${eyesReactionId ?? "none"}`,
+        );
+        writeJson(res, 202, {
+          accepted: true,
+          enqueued: dispatch.enqueued,
+          merged: dispatch.merged,
+          steered: dispatch.steered,
+          jobId: dispatch.jobId,
+        });
+        return;
+      }
+
+      // 8. Programmatic policy step 3: if thread was never handled by `/pi`, default ignore.
+      if (!deps.db.hasPiHandledThread(msg.repo.full_name, msg.issueNumber)) {
+        log(
+          `[pi-bot] webhook ignored: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} reason=trigger_not_matched (expected=${deps.env.botTrigger})`,
+        );
+        writeJson(res, 200, { ignored: true });
+        return;
+      }
+
+      // 9. Programmatic policy step 4: if no slow-path classifier is configured or enabled, default ignore.
+      const triageEnabled = repoConfig?.reply?.triage?.enabled ?? deps.env.triageEnabled;
+      const triageModel = repoConfig?.reply?.triage?.model ?? deps.env.triageModel;
+      const triageApi = repoConfig?.reply?.triage?.api ?? deps.env.triageApi;
+      const triageUrl =
+        repoConfig?.reply?.triage?.url ??
+        repoConfig?.gateway?.url ??
+        deps.env.magpieGatewayUrl;
+      const triageToken =
+        repoConfig?.reply?.triage?.token ??
+        (repoConfig
+          ? resolveGatewayToken(repoConfig, { MAGPIE_GATEWAY_KEY: deps.env.magpieGatewayKey })
+          : deps.env.magpieGatewayKey);
+      const triageTimeoutMs =
+        repoConfig?.reply?.triage?.timeoutMs ?? deps.env.triageTimeoutMs;
+      const minConfidence = repoConfig?.reply?.triage?.minConfidence;
+      const minProbability = repoConfig?.reply?.triage?.minProbability;
+      const noulThreshold = repoConfig?.reply?.triage?.noulThreshold;
+
+      if (!triageEnabled || !triageModel || !triageToken) {
+        log(
+          `[pi-bot] webhook ignored: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} reason=triage_unconfigured_or_disabled`,
+        );
+        writeJson(res, 200, { ignored: true });
+        return;
+      }
+
+      const resolvedTriageApi = triageApi ?? inferTriageApi(triageModel);
+
+      // 10. Slow path classification (async after returning 202 to avoid webhook timeout).
+      const triagePromise = (async () => {
+        const recentCandidates = deps.db
+          .listThreadMessages(msg.repo.full_name, msg.issueNumber, ["buffered"])
+          .map((c) => ({
+            actor: c.actor,
+            body: c.rawBody || c.userPrompt,
+            createdAt: c.createdAt,
+          }));
+
+        const recentComments =
+          typeof deps.github?.listRecentIssueComments === "function"
+            ? await deps.github
+                .listRecentIssueComments(
+                  msg.installationId,
+                  msg.repo.owner.login,
+                  msg.repo.name,
+                  msg.issueNumber,
+                  {
+                    limit: 8,
+                    ...(msg.triggerCommentId !== undefined
+                      ? { excludeCommentId: msg.triggerCommentId }
+                      : {}),
+                  },
+                )
+                .then((items) =>
+                  items.map((c) => ({
+                    actor: c.author,
+                    isBot: c.isBot,
+                    body: c.body,
+                    ...(c.createdAt ? { createdAt: c.createdAt } : {}),
+                  })),
+                )
+                .catch(() => [])
+            : [];
+
+        const triageConfig =
+          resolvedTriageApi === "system-one"
+            ? {
+                api: "system-one" as const,
+                gatewayUrl: triageUrl,
+                token: triageToken,
+                model: triageModel,
+                timeoutMs: triageTimeoutMs,
+                ...(minConfidence !== undefined ? { minConfidence } : {}),
+                ...(minProbability !== undefined ? { minProbability } : {}),
+                ...(noulThreshold !== undefined ? { noulThreshold } : {}),
+                ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+              }
+            : {
+                api: resolvedTriageApi,
+                gatewayUrl: triageUrl,
+                token: triageToken,
+                model: triageModel,
+                timeoutMs: triageTimeoutMs,
+                ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+              };
+
+        const triageResult = await classify(
+          {
+            repoFullName: msg.repo.full_name,
+            issueNumber: msg.issueNumber,
+            isPullRequest: msg.isPullRequest,
+            title: msg.title,
+            ...(msg.issueBody.trim().length > 0 ? { issueBody: msg.issueBody } : {}),
+            actor: msg.actor,
+            body: msg.rawBody,
+            ...(msg.reviewCommentPath ? { reviewCommentPath: msg.reviewCommentPath } : {}),
+            ...(msg.reviewCommentLine !== undefined
+              ? { reviewCommentLine: msg.reviewCommentLine }
+              : {}),
+            ...(recentComments.length > 0 ? { recentComments } : {}),
+            ...(recentCandidates.length > 0 ? { recentCandidates } : {}),
+          },
+          triageConfig,
+        );
+
+        const scoreSummary = `choice=${triageResult.rawChoice ?? triageResult.level} conf=${triageResult.confidence !== undefined ? triageResult.confidence.toFixed(3) : "none"} prob=${triageResult.probability !== undefined ? triageResult.probability.toFixed(3) : "none"} noul=${triageResult.noulProbability !== undefined ? triageResult.noulProbability.toFixed(3) : "none"}`;
+
+        if (triageResult.level === "ignore") {
+          log(
+            `[pi-bot] webhook triage ignored: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} api=${triageResult.api} model=${triageResult.model} ${scoreSummary} reason=${triageResult.reason ?? "classified_ignore"}`,
+          );
+          return;
+        }
+
+        if (triageResult.level === "candidate") {
+          const candidatePayload = messageToJobPayload(
+            msg,
+            msg.rawBody.trim() || "(empty comment)",
+            false,
+          );
+          deps.db.insertThreadMessage({
+            payload: candidatePayload,
+            rawBody: msg.rawBody,
+            level: "candidate",
+            status: "buffered",
+          });
+          log(
+            `[pi-bot] webhook triage candidate: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} actor=${msg.actor} api=${triageResult.api} model=${triageResult.model} ${scoreSummary}`,
+          );
+          return;
+        }
+
+        const hasQueuedIssueJob =
+          deps.db.findQueuedMentionJobForIssue(msg.repo.full_name, msg.issueNumber) !==
+          undefined;
+        if (
+          !hasQueuedIssueJob &&
+          deps.db.countQueuedForRepo(msg.repo.full_name) >= deps.env.queueMaxPerRepo
+        ) {
+          log(
+            `[pi-bot] webhook triage rejected: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} reason=queue_limit_reached`,
+          );
+          return;
+        }
+
+        const baseJob = messageToJobPayload(
+          msg,
+          msg.rawBody.trim() ||
+            "Please inspect this issue/pull request and assist based on the thread context.",
+          false,
+        );
+        const eyesReactionId = await addEyesBestEffort(
+          baseJob,
+          eventLabel,
+          deliveryId,
+          targetLabel,
+        );
+        const jobToDispatch: MentionJobPayload =
+          eyesReactionId !== undefined ? { ...baseJob, eyesReactionId } : baseJob;
+        const dispatch = await dispatchExplicit(jobToDispatch, repoConfig, msg.rawBody);
+        log(
+          `[pi-bot] webhook triage explicit_request: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} actor=${msg.actor} api=${triageResult.api} model=${triageResult.model} ${scoreSummary} enqueued=${dispatch.enqueued} merged=${dispatch.merged} steered=${dispatch.steered} jobId=${dispatch.jobId ?? "none"}`,
+        );
+      })()
+        .catch((err) => {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          log(
+            `[pi-bot] webhook triage error: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} error=${errMsg}`,
+          );
+        })
+        .finally(() => {
+          pendingTriage.delete(triagePromise);
+        });
+
+      pendingTriage.add(triagePromise);
+      writeJson(res, 202, { accepted: true, triage: "pending" });
       return;
     }
 
     writeJson(res, 404, { error: "Not found" });
   });
+
+  pendingTriageMap.set(server, pendingTriage);
+  return server;
 }

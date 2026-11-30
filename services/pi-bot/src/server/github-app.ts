@@ -37,6 +37,14 @@ export interface PullRequestMetadata {
   readonly isFork: boolean;
 }
 
+export interface IssueCommentSummary {
+  readonly id: number;
+  readonly author: string;
+  readonly isBot: boolean;
+  readonly body: string;
+  readonly createdAt: string;
+}
+
 export type GitHubReaction = "eyes" | "rocket" | "confused";
 
 export type GitHubReactionTarget =
@@ -428,6 +436,50 @@ export class GitHubAppClient {
       return "";
     }
     return await resp.text();
+  }
+
+  async listRecentIssueComments(
+    installationId: number,
+    owner: string,
+    repo: string,
+    issueNumber: number,
+    options?: { readonly limit?: number; readonly excludeCommentId?: number },
+  ): Promise<IssueCommentSummary[]> {
+    const limit = Math.max(1, options?.limit ?? 8);
+    const resp = await this.request(
+      installationId,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/comments?per_page=100`,
+    );
+    if (!resp.ok) {
+      return [];
+    }
+    const items = (await resp.json().catch(() => [])) as Array<{
+      id?: number;
+      body?: string | null;
+      created_at?: string;
+      user?: { login?: string; type?: string } | null;
+    }>;
+    if (!Array.isArray(items)) {
+      return [];
+    }
+    const filtered = items.filter(
+      (item) =>
+        typeof item.id === "number" &&
+        (options?.excludeCommentId === undefined || item.id !== options.excludeCommentId),
+    );
+    return filtered.slice(-limit).map((item) => {
+      const login = item.user?.login?.trim() || "unknown";
+      const isBot =
+        (item.user?.type ?? "").toLowerCase() === "bot" ||
+        login.toLowerCase().endsWith("[bot]");
+      return {
+        id: item.id!,
+        author: login,
+        isBot,
+        body: item.body ?? "",
+        createdAt: item.created_at ?? "",
+      };
+    });
   }
 
   async createComment(

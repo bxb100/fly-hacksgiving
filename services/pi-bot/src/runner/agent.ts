@@ -7,6 +7,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
   AssistantEntry,
+  ConversationIdle,
   createRegistry,
   defineExtension,
   defineTool,
@@ -25,6 +26,7 @@ import type {
   PublishOutcome,
   RunnerTaskPayload,
   RunnerTaskResult,
+  SteerMessagePayload,
 } from "../shared/protocol.js";
 import { loadContextFiles, loadMagpieContext } from "./context-files.js";
 import { buildGitBashEnv, commitAndPushChanges, syncRepoToTarget } from "./git-workspace.js";
@@ -119,22 +121,26 @@ function checkpointAndBumpSessionRevision(sessionPath: string): void {
   }
 }
 
-async function submitAndWait(
-  harnessRoot: Awaited<ReturnType<Harness["root"]>>,
-  content: string,
-  requestId: string,
-  deadlineMs: number,
-): Promise<{ status: "done" | "unanswered"; text: string; stopReason: string | undefined; error?: string }> {
-  const context = BACKGROUND_CONTEXT;
-  const submission: Submission = await harnessRoot.submit(
-    {
-      type: "input",
-      content,
-      requestId,
-    },
-    context,
-  );
+type SubmissionWaitOutcome =
+  | {
+      readonly status: "done";
+      readonly answerId: unknown;
+      readonly text: string;
+      readonly stopReason: string | undefined;
+    }
+  | {
+      readonly status: "unanswered";
+      readonly text: "";
+      readonly stopReason: undefined;
+      readonly error: string;
+    };
 
+async function awaitSubmissionOutcome(
+  harnessRoot: Awaited<ReturnType<Harness["root"]>>,
+  submission: Submission,
+  deadlineMs: number,
+): Promise<SubmissionWaitOutcome> {
+  const context = BACKGROUND_CONTEXT;
   const remainingMs = Math.max(1000, deadlineMs - Date.now());
   let timer: NodeJS.Timeout | undefined;
   const timeoutPromise = new Promise<"timeout">((resolve) => {
@@ -167,6 +173,7 @@ async function submitAndWait(
     const extracted = extractAssistantText(assistantMsg);
     return {
       status: "done",
+      answerId: settled.answer,
       text: extracted.text,
       stopReason: extracted.stopReason,
     };
@@ -184,6 +191,23 @@ async function submitAndWait(
     stopReason: undefined,
     error: `${settled.reason ?? "unanswered"}${detail}`,
   };
+}
+
+async function submitAndWait(
+  harnessRoot: Awaited<ReturnType<Harness["root"]>>,
+  content: string,
+  requestId: string,
+  deadlineMs: number,
+): Promise<SubmissionWaitOutcome> {
+  const submission: Submission = await harnessRoot.submit(
+    {
+      type: "input",
+      content,
+      requestId,
+    },
+    BACKGROUND_CONTEXT,
+  );
+  return await awaitSubmissionOutcome(harnessRoot, submission, deadlineMs);
 }
 
 /**
@@ -478,6 +502,7 @@ export async function executeAgentTask(
         stream: { timeoutMs: 120_000, maxRetries: 2 },
         retry: { enabled: true, maxRetries: 3, baseDelayMs: 1000 },
         restartLimit: 5,
+        steeringMode: "all",
       },
       onReport: (report) => {
         const errMsg =
@@ -507,82 +532,214 @@ export async function executeAgentTask(
     harness.resume();
 
     const deadlineMs = Date.now() + payload.timeoutSeconds * 1000;
-    let turn = await submitAndWait(root, payload.prompt, payload.requestId, deadlineMs);
+    const admittedSteers: Array<{ deliveryId: string; submission: Submission }> = [];
+    const steeredDeliveryIds: string[] = [];
+    const processedSteerFiles = new Set<string>();
+    let pollingStopped = false;
+    let pollInFlight: Promise<void> | null = null;
 
-    if (turn.status === "unanswered") {
-      return {
-        success: false,
-        response: turn.error ?? "Agent failed without an answer",
-        error: turn.error ?? "Agent failed without an answer",
-        syncMethod,
+    const pollSteerInbox = async (): Promise<void> => {
+      if (pollingStopped || !payload.steerInboxDir) return;
+      let entries: string[];
+      try {
+        entries = (await fs.readdir(payload.steerInboxDir))
+          .filter((name) => name.endsWith(".json"))
+          .sort();
+      } catch {
+        return;
+      }
+
+      for (const fileName of entries) {
+        if (pollingStopped) break;
+        if (processedSteerFiles.has(fileName)) continue;
+
+        const fullPath = path.join(payload.steerInboxDir, fileName);
+        let raw: string;
+        try {
+          raw = await fs.readFile(fullPath, "utf8");
+        } catch {
+          continue;
+        }
+
+        let msg: SteerMessagePayload;
+        try {
+          msg = JSON.parse(raw) as SteerMessagePayload;
+        } catch {
+          continue;
+        }
+        if (!msg || typeof msg.deliveryId !== "string" || typeof msg.prompt !== "string") {
+          processedSteerFiles.add(fileName);
+          continue;
+        }
+
+        processedSteerFiles.add(fileName);
+        try {
+          const submission = await root.submit(
+            {
+              type: "input",
+              content: msg.prompt,
+              requestId: `steer-${msg.deliveryId}`,
+              whenBusy: "steer",
+              whenIdle: "reject",
+            },
+            context,
+          );
+          admittedSteers.push({ deliveryId: msg.deliveryId, submission });
+        } catch (error) {
+          if (
+            error instanceof ConversationIdle ||
+            (error instanceof Error && error.name === "ConversationIdle")
+          ) {
+            // Turn already reached idle; control plane will rerun any unconsumed pending message.
+            continue;
+          }
+          const errMsg = error instanceof Error ? error.message : String(error);
+          reports.push(`steer_submit_error: ${errMsg}`);
+        }
+      }
+    };
+
+    const scheduleSteerPoll = (): void => {
+      if (pollingStopped || pollInFlight) return;
+      pollInFlight = pollSteerInbox().finally(() => {
+        pollInFlight = null;
+      });
+    };
+
+    const steerPollTimer = payload.steerInboxDir
+      ? setInterval(scheduleSteerPoll, Math.max(50, payload.steerPollIntervalMs ?? 300))
+      : undefined;
+    steerPollTimer?.unref?.();
+
+    try {
+      const parts: string[] = [];
+      const seenAnswerIds = new Set<unknown>();
+
+      const continueIfCutOff = async (
+        initial: Extract<SubmissionWaitOutcome, { status: "done" }>,
+        requestPrefix: string,
+      ): Promise<boolean> => {
+        let current = initial;
+        let cutOffCount = 0;
+        while (current.stopReason === "length" && cutOffCount < MAX_CUT_OFFS) {
+          cutOffCount += 1;
+          const cont = await submitAndWait(
+            root,
+            CONTINUE_PROMPT,
+            `${requestPrefix}-continue-${cutOffCount}`,
+            deadlineMs,
+          );
+          if (cont.status === "unanswered") {
+            return false;
+          }
+          if (!seenAnswerIds.has(cont.answerId)) {
+            seenAnswerIds.add(cont.answerId);
+            if (cont.text) parts.push(cont.text);
+          }
+          current = cont;
+        }
+        return true;
       };
-    }
 
-    const parts: string[] = [];
-    if (turn.text) parts.push(turn.text);
+      const turn = await submitAndWait(root, payload.prompt, payload.requestId, deadlineMs);
 
-    let cutOffCount = 0;
-    while (turn.stopReason === "length" && cutOffCount < MAX_CUT_OFFS) {
-      cutOffCount += 1;
-      const cont = await submitAndWait(
-        root,
-        CONTINUE_PROMPT,
-        `${payload.requestId}-continue-${cutOffCount}`,
-        deadlineMs,
-      );
-      if (cont.status === "unanswered") {
+      if (turn.status === "unanswered") {
         return {
           success: false,
-          response: parts.join("\n\n") || (cont.error ?? "Run interrupted during continuation"),
-          error: cont.error ?? "Run interrupted during continuation",
+          response: turn.error || "Agent failed without an answer",
+          error: turn.error || "Agent failed without an answer",
           syncMethod,
         };
       }
-      if (cont.text) parts.push(cont.text);
-      turn = cont;
-    }
 
-    if (parts.join("").trim().length === 0) {
-      const summary = await submitAndWait(
-        root,
-        SUMMARY_PROMPT,
-        `${payload.requestId}-summary`,
-        deadlineMs,
-      );
-      if (summary.status === "done" && summary.text) {
-        parts.push(summary.text);
+      seenAnswerIds.add(turn.answerId);
+      if (turn.text) parts.push(turn.text);
+
+      if (!(await continueIfCutOff(turn, payload.requestId))) {
+        return {
+          success: false,
+          response: parts.join("\n\n") || "Run interrupted during continuation",
+          error: "Run interrupted during continuation",
+          syncMethod,
+        };
+      }
+
+      // Wait for any active poll tick, then drain any admitted in-flight steer submissions.
+      if (pollInFlight) {
+        await pollInFlight;
+      }
+      await pollSteerInbox();
+
+      let steerIdx = 0;
+      while (steerIdx < admittedSteers.length) {
+        const item = admittedSteers[steerIdx++]!;
+        const steerOutcome = await awaitSubmissionOutcome(root, item.submission, deadlineMs);
+        if (steerOutcome.status !== "done") {
+          continue;
+        }
+        steeredDeliveryIds.push(item.deliveryId);
+        if (!seenAnswerIds.has(steerOutcome.answerId)) {
+          seenAnswerIds.add(steerOutcome.answerId);
+          if (steerOutcome.text) parts.push(steerOutcome.text);
+          if (!(await continueIfCutOff(steerOutcome, `steer-${item.deliveryId}`))) {
+            break;
+          }
+        }
+        if (pollInFlight) {
+          await pollInFlight;
+        }
+        await pollSteerInbox();
+      }
+
+      if (parts.join("").trim().length === 0) {
+        const summary = await submitAndWait(
+          root,
+          SUMMARY_PROMPT,
+          `${payload.requestId}-summary`,
+          deadlineMs,
+        );
+        if (summary.status === "done" && summary.text) {
+          parts.push(summary.text);
+        }
+      }
+
+      if (
+        !latestPublished &&
+        payload.autoPublish !== "none" &&
+        !payload.isForkPr &&
+        payload.allowedPublishBranch !== null
+      ) {
+        latestPublished =
+          (await publishViaGitAndConnector({
+            branchName: payload.allowedPublishBranch,
+            commitMessage: `pi-bot: address #${payload.issueNumber}`,
+            prTitle: `pi-bot: address #${payload.issueNumber}`,
+            prBody: `Automated changes for #${payload.issueNumber}.`,
+            createPr: !payload.isPullRequest && payload.autoPublish === "pr",
+          })) ?? undefined;
+      }
+
+      const finalResponse =
+        parts.join("\n\n").trim() ||
+        (latestPublished
+          ? `Changes were published to \`${latestPublished.branchName}\` (${latestPublished.commitSha.slice(0, 7)}).`
+          : "Task completed.");
+
+      return {
+        success: true,
+        response: finalResponse,
+        syncMethod,
+        ...(latestPublished ? { published: latestPublished } : {}),
+        ...(reports.length > 0 ? { reports } : {}),
+        ...(steeredDeliveryIds.length > 0 ? { steeredDeliveryIds } : {}),
+      };
+    } finally {
+      pollingStopped = true;
+      if (steerPollTimer) clearInterval(steerPollTimer);
+      if (pollInFlight) {
+        await (pollInFlight as Promise<void>).catch(() => undefined);
       }
     }
-
-    if (
-      !latestPublished &&
-      payload.autoPublish !== "none" &&
-      !payload.isForkPr &&
-      payload.allowedPublishBranch !== null
-    ) {
-      latestPublished =
-        (await publishViaGitAndConnector({
-          branchName: payload.allowedPublishBranch,
-          commitMessage: `pi-bot: address #${payload.issueNumber}`,
-          prTitle: `pi-bot: address #${payload.issueNumber}`,
-          prBody: `Automated changes for #${payload.issueNumber}.`,
-          createPr: !payload.isPullRequest && payload.autoPublish === "pr",
-        })) ?? undefined;
-    }
-
-    const finalResponse =
-      parts.join("\n\n").trim() ||
-      (latestPublished
-        ? `Changes were published to \`${latestPublished.branchName}\` (${latestPublished.commitSha.slice(0, 7)}).`
-        : "Task completed.");
-
-    return {
-      success: true,
-      response: finalResponse,
-      syncMethod,
-      ...(latestPublished ? { published: latestPublished } : {}),
-      ...(reports.length > 0 ? { reports } : {}),
-    };
   } finally {
     await harness.close(context).catch(() => undefined);
     checkpointAndBumpSessionRevision(payload.sessionPath);
