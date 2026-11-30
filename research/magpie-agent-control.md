@@ -27,6 +27,24 @@ Fly Sprites use their own persistent filesystem. Checkpoints capture the writabl
 
 Magpie's `/config` is attached to the Magpie Machine (see `infra/main.tf` and `services/magpie/fly.toml`). A Sprite cannot be mounted to that same Fly Volume. Even if one ran a Fly Machine as an intermediary, mounting the same volume into a Sprite is not a supported volume-sharing arrangement. A network filesystem/object-storage service or an authenticated API would be needed for cross-machine distribution; the existing Magpie API is already that service.
 
+## Change Notification Bridge
+
+A shim is viable if it is an event/invalidation bridge, not a shared filesystem. On a Magpie library update, it should notify pi-bot that a library version changed. The event should carry only an ETag or digest, timestamp, and scope; pi-bot remains responsible for fetching the authoritative payload from the authenticated library API. The event is a hint to refresh, not trusted file content.
+
+Suggested flow:
+
+1. Magpie (or a small adapter observing library writes) emits an authenticated `library_changed` event containing the new version identifier.
+2. pi-bot validates and deduplicates the event, then enqueues an idempotent refresh job.
+3. The worker fetches the library using the API and ETag, applies repository policy and skill allowlists, validates paths and sizes, and stages an immutable bundle.
+4. After validation, the worker atomically makes the bundle current. Failed fetches or writes leave the prior known-good bundle active.
+5. Task startup restores the base checkpoint, checks/refreshes the library bundle, and only then starts the agent. This ordering matters because restoring a checkpoint can overwrite changes made to a Sprite earlier.
+
+Prefer task-start refresh as the correctness path, with the event bridge as a latency optimization and periodic ETag polling as a recovery path for dropped events. This avoids requiring a base checkpoint rebuild for every library update. If checkpoint refresh is retained as an optimization, coalesce events and avoid rebuilding every repository checkpoint synchronously; active tasks should continue on the immutable bundle digest they started with.
+
+The bridge needs authenticated delivery, replay/idempotency handling, per-repository policy enforcement, audit records, bounded retries, and a defined Magpie-outage policy (typically use last-known-good content, while surfacing its age). Do not put gateway secrets in events, bundles, or checkpoints. Before implementing, verify whether the deployed Magpie version exposes a library-change hook or webhook; if not, implement notification in Magpie or use a small adapter/poller rather than assuming such a hook exists.
+
+This keeps the boundaries clear: API for content, event for invalidation, Sprite filesystem for a task's local immutable copy. It provides the requested signal-driven refresh without introducing unsupported Fly Volume sharing.
+
 ## Recommended Control Plane
 
 ### 1. Separate policy from repository content
