@@ -358,6 +358,8 @@ function makeEnv(tmpDir: string, runnerPath: string, pem: string, overrides: Par
     magpieGatewayKey: "sk-magpie-key-secret",
     magpieGatewayApi: undefined,
     magpieDefaultModel: undefined,
+    magpiePolicyMode: "legacy",
+    magpieDefaultSkills: null,
     magpieAgentId: "pi",
     onboardingIncludeToken: true,
     syncPollTickSeconds: 30,

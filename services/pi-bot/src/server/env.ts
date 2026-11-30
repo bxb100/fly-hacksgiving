@@ -9,6 +9,11 @@ import {
 } from "../shared/magpie-config.js";
 import type { AutoPublishMode } from "../shared/protocol.js";
 import { DEFAULT_ASSOCIATIONS } from "../shared/triggers.js";
+import {
+  parseDefaultSkills,
+  parseMagpiePolicyMode,
+  type MagpiePolicyMode,
+} from "./magpie-policy.js";
 
 export interface BotEnv {
   readonly port: number;
@@ -24,6 +29,8 @@ export interface BotEnv {
   readonly magpieGatewayKey: string | undefined;
   readonly magpieGatewayApi: string | undefined;
   readonly magpieDefaultModel: string | undefined;
+  readonly magpiePolicyMode: MagpiePolicyMode;
+  readonly magpieDefaultSkills: readonly string[] | null;
   readonly magpieAgentId: string;
   readonly onboardingIncludeToken: boolean;
   readonly syncPollTickSeconds: number;
@@ -193,6 +200,8 @@ export function loadBotEnv(
     magpieGatewayKey: env.MAGPIE_GATEWAY_KEY?.trim() || undefined,
     magpieGatewayApi: env.MAGPIE_GATEWAY_API?.trim() || undefined,
     magpieDefaultModel: env.MAGPIE_DEFAULT_MODEL?.trim() || undefined,
+    magpiePolicyMode: parseMagpiePolicyMode(env.MAGPIE_POLICY_MODE),
+    magpieDefaultSkills: parseDefaultSkills(env.MAGPIE_DEFAULT_SKILLS),
     magpieAgentId: env.MAGPIE_AGENT_ID?.trim() || "pi",
     onboardingIncludeToken: parseBool(env.BOT_ONBOARDING_INCLUDE_TOKEN, true),
     syncPollTickSeconds: parsePositiveInt(env.PI_BOT_SYNC_TICK_SECONDS, 30),

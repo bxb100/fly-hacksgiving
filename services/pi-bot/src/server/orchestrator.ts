@@ -17,6 +17,8 @@ import {
   parseMagpieYaml,
   resolveGatewayConfig,
   resolveGatewayToken,
+  type MagpieRepoConfig,
+  type ResolvedGatewayConfig,
 } from "../shared/magpie-config.js";
 import { buildAgentPrompt, buildSteerPrompt } from "../shared/prompts.js";
 import type {
@@ -41,6 +43,14 @@ import {
   type ThreadMessageRecord,
 } from "./db.js";
 import type { BotEnv } from "./env.js";
+import {
+  applySkillAllowlist,
+  MagpiePolicyError,
+  resolveMagpiePolicy,
+  toGatewayRepoConfig,
+  type EffectiveMagpiePolicy,
+  type MagpiePolicyDefaults,
+} from "./magpie-policy.js";
 import {
   GitHubAppClient,
   type GitHubReaction,
@@ -720,21 +730,120 @@ export class JobOrchestrator {
       .slice(0, 24);
   }
 
+  private magpiePolicyDefaults(): MagpiePolicyDefaults {
+    return {
+      mode: this.deps.env.magpiePolicyMode,
+      defaultModel: this.deps.env.magpieDefaultModel,
+      defaultSkills: this.deps.env.magpieDefaultSkills,
+    };
+  }
+
+  private gatewayEnv(): Record<string, string | undefined> {
+    return {
+      MAGPIE_GATEWAY_URL: this.deps.env.magpieGatewayUrl,
+      MAGPIE_GATEWAY_API: this.deps.env.magpieGatewayApi,
+    };
+  }
+
+  /**
+   * Resolve the effective Magpie policy for a repository.
+   *
+   * Legacy mode keeps reading `.github/magpie.yaml` (fork PRs always read the default branch).
+   * Centralized mode never reads repository content, so a fork cannot influence gateway, model,
+   * or skill selection.
+   */
+  private async resolveRepoPolicy(params: {
+    readonly installationId: number;
+    readonly owner: string;
+    readonly repo: string;
+    readonly configRef: string;
+    readonly defaultBranch: string;
+    readonly isForkPr: boolean;
+  }): Promise<{ policy: EffectiveMagpiePolicy; legacyConfig?: MagpieRepoConfig }> {
+    const repoFullName = `${params.owner}/${params.repo}`;
+    if (this.deps.env.magpiePolicyMode === "centralized") {
+      const record = this.deps.db.getMagpiePolicy(repoFullName);
+      return {
+        policy: resolveMagpiePolicy(this.magpiePolicyDefaults(), {
+          repoFullName,
+          ...(record ? { record } : {}),
+        }),
+      };
+    }
+
+    const configRef = params.isForkPr ? params.defaultBranch : params.configRef;
+    const raw =
+      (await this.deps.github.getFileContent(
+        params.installationId,
+        params.owner,
+        params.repo,
+        MAGPIE_CONFIG_PATH,
+        configRef,
+      )) ??
+      (configRef !== params.defaultBranch
+        ? await this.deps.github.getFileContent(
+            params.installationId,
+            params.owner,
+            params.repo,
+            MAGPIE_CONFIG_PATH,
+            params.defaultBranch,
+          )
+        : null);
+    const legacyConfig = raw === null ? undefined : parseMagpieYaml(raw);
+    const policy = resolveMagpiePolicy(this.magpiePolicyDefaults(), {
+      repoFullName,
+      ...(legacyConfig ? { legacyConfig } : {}),
+    });
+    return { policy, ...(legacyConfig ? { legacyConfig } : {}) };
+  }
+
+  /** Resolve gateway endpoint plus the credential allowed by the active policy mode. */
+  private resolvePolicyGateway(
+    policy: EffectiveMagpiePolicy,
+    legacyConfig: MagpieRepoConfig | undefined,
+  ): { gatewayConfig: ResolvedGatewayConfig; gatewayToken: string | undefined } {
+    const gatewayConfig = resolveGatewayConfig(toGatewayRepoConfig(policy), this.gatewayEnv());
+    const gatewayToken =
+      policy.mode === "legacy" && legacyConfig
+        ? resolveGatewayToken(legacyConfig, {
+            MAGPIE_GATEWAY_KEY: this.deps.env.magpieGatewayKey,
+          })
+        : this.deps.env.magpieGatewayKey?.trim() || undefined;
+    return { gatewayConfig, gatewayToken };
+  }
+
   private async syncMagpieLibraryToSprite(
     sprite: SpriteInstance,
     gatewayUrl: string,
     gatewayToken: string | undefined,
+    policy: EffectiveMagpiePolicy,
   ): Promise<string> {
     const magpieRoot = "/opt/pi-bot/magpie";
     await sprite.exec(`rm -rf ${magpieRoot} && mkdir -p ${magpieRoot}/skills`).catch(() => undefined);
     await sprite.mkdir(`${magpieRoot}/skills`);
 
-    if (!gatewayToken) {
+    const writeManifest = async (fields: Record<string, unknown>): Promise<void> => {
       await sprite.writeFile(
         `${magpieRoot}/manifest.json`,
-        JSON.stringify({ etag: "", instructionsActive: "", skills: [] }, null, 2),
+        JSON.stringify(
+          {
+            ...fields,
+            policy: {
+              mode: policy.mode,
+              version: policy.version,
+              fingerprint: policy.fingerprint,
+              allowedSkills: policy.allowedSkills,
+            },
+          },
+          null,
+          2,
+        ),
         0o644,
       );
+    };
+
+    if (!gatewayToken) {
+      await writeManifest({ etag: "", instructionsActive: "", skills: [] });
       return "";
     }
 
@@ -746,20 +855,38 @@ export class JobOrchestrator {
 
     const lib = await client.fetchLibrary().catch(() => null);
     if (!lib || lib.notModified) {
-      await sprite.writeFile(
-        `${magpieRoot}/manifest.json`,
-        JSON.stringify({ etag: "", instructionsActive: "", skills: [] }, null, 2),
-        0o644,
-      );
+      await writeManifest({ etag: "", instructionsActive: "", skills: [] });
       return "";
     }
 
     const snap = lib.snapshot;
+    const selection = applySkillAllowlist(snap, policy.allowedSkills);
+    if (selection.missing.length > 0) {
+      this.logEvent("magpie_skills_unavailable", {
+        repo: policy.repoFullName,
+        policyVersion: policy.version,
+        missing: selection.missing,
+      });
+    }
+    if (
+      policy.instructionsActive &&
+      snap.instructionsActive &&
+      policy.instructionsActive !== snap.instructionsActive
+    ) {
+      this.logEvent("magpie_instructions_mismatch", {
+        repo: policy.repoFullName,
+        policyVersion: policy.version,
+        requested: policy.instructionsActive,
+        active: snap.instructionsActive,
+      });
+    }
+
     if (snap.instructionsText.trim().length > 0) {
       await sprite.writeFile(`${magpieRoot}/AGENTS.md`, snap.instructionsText, 0o644);
     }
 
     const skillMetas: Array<{ name: string; note?: string; path: string }> = [];
+    for (const skill of selection.skills) {    const skillMetas: Array<{ name: string; note?: string; path: string }> = [];
     for (const skill of snap.skills) {
       const safeName = skill.name.replace(/[^a-zA-Z0-9._-]/g, "_");
       const skillDir = `${magpieRoot}/skills/${safeName}`;
@@ -778,21 +905,15 @@ export class JobOrchestrator {
       });
     }
 
-    await sprite.writeFile(
-      `${magpieRoot}/manifest.json`,
-      JSON.stringify(
-        {
-          etag: snap.etag,
-          instructionsActive: snap.instructionsActive,
-          skills: skillMetas,
-        },
-        null,
-        2,
-      ),
-      0o644,
-    );
+    await writeManifest({
+      etag: snap.etag,
+      instructionsActive: snap.instructionsActive,
+      skills: skillMetas,
+      missingSkills: selection.missing,
+    });
 
     return snap.etag;
+  }    return snap.etag;
   }
 
   private async rebuildBaseSnapshot(
@@ -805,6 +926,7 @@ export class JobOrchestrator {
     gatewayUrl: string,
     gatewayToken: string | undefined,
     runnerHash: string,
+    policy: EffectiveMagpiePolicy,
   ): Promise<RepoSpriteRecord> {
     const repoFullName = `${owner}/${repo}`;
     this.setPhase(job, "bootstrap");
@@ -874,7 +996,12 @@ export class JobOrchestrator {
       );
     }
 
-    const magpieEtag = await this.syncMagpieLibraryToSprite(sprite, gatewayUrl, gatewayToken);
+    const magpieEtag = await this.syncMagpieLibraryToSprite(
+      sprite,
+      gatewayUrl,
+      gatewayToken,
+      policy,
+    );
     const etagShort = magpieEtag.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "none";
     await sprite
       .exec(
@@ -882,7 +1009,7 @@ export class JobOrchestrator {
       )
       .catch(() => undefined);
     const checkpointId = await sprite.createCheckpoint(
-      `base:${repoFullName}:${matResult.sha.slice(0, 7)}:${etagShort}`,
+      `base:${repoFullName}:${matResult.sha.slice(0, 7)}:${etagShort}:p${policy.version}-${policy.fingerprint.slice(0, 6)}`,
     );
 
     return this.deps.db.upsertRepoSprite({
@@ -891,6 +1018,7 @@ export class JobOrchestrator {
       baseCheckpointId: checkpointId,
       repoRev: matResult.sha,
       magpieLibraryEtag: magpieEtag,
+      magpiePolicyHash: policy.fingerprint,
       runnerHash,
       defaultBranch,
     });
@@ -1031,26 +1159,42 @@ export class JobOrchestrator {
     p: RefreshSnapshotJobPayload,
     startedAt: number,
   ): Promise<void> {
-    const magpieRaw = await this.deps.github.getFileContent(
-      p.installationId,
-      p.owner,
-      p.repo,
-      MAGPIE_CONFIG_PATH,
-      p.defaultBranch,
-    );
-    if (magpieRaw === null) {
-      this.deps.db.completeJob(job.id, { durationMs: Date.now() - startedAt });
+    let resolved: { policy: EffectiveMagpiePolicy; legacyConfig?: MagpieRepoConfig };
+    try {
+      resolved = await this.resolveRepoPolicy({
+        installationId: p.installationId,
+        owner: p.owner,
+        repo: p.repo,
+        configRef: p.defaultBranch,
+        defaultBranch: p.defaultBranch,
+        isForkPr: false,
+      });
+    } catch (error) {
+      if (error instanceof MagpiePolicyError && error.code === "missing_repository_config") {
+        this.deps.db.completeJob(job.id, { durationMs: Date.now() - startedAt });
+        return;
+      }
+      throw error;
+    }
+
+    if (!resolved.policy.enabled) {
+      const skippedMs = Date.now() - startedAt;
+      this.deps.db.completeJob(job.id, { durationMs: skippedMs });
+      this.logEvent("snapshot_refresh_skipped", {
+        jobId: job.id,
+        deliveryId: p.deliveryId,
+        repo: p.repoFullName,
+        reason: "repository_disabled_by_policy",
+        policyVersion: resolved.policy.version,
+        durationMs: skippedMs,
+      });
       return;
     }
 
-    const repoConfig = parseMagpieYaml(magpieRaw);
-    const gatewayConfig = resolveGatewayConfig(repoConfig, {
-      MAGPIE_GATEWAY_URL: this.deps.env.magpieGatewayUrl,
-      MAGPIE_GATEWAY_API: this.deps.env.magpieGatewayApi,
-    });
-    const gatewayToken = resolveGatewayToken(repoConfig, {
-      MAGPIE_GATEWAY_KEY: this.deps.env.magpieGatewayKey,
-    });
+    const { gatewayConfig, gatewayToken } = this.resolvePolicyGateway(
+      resolved.policy,
+      resolved.legacyConfig,
+    );
 
     const { sprite } = await this.deps.sprites.ensureSprite(p.repoFullName);
     const runnerHash = await this.computeRunnerHash();
@@ -1065,6 +1209,7 @@ export class JobOrchestrator {
       gatewayConfig.baseUrl,
       gatewayToken,
       runnerHash,
+      resolved.policy,
     );
 
     const durationMs = Date.now() - startedAt;
@@ -1080,6 +1225,9 @@ export class JobOrchestrator {
       repoRev: record.repoRev,
       checkpointId: record.baseCheckpointId,
       magpieLibraryEtag: record.magpieLibraryEtag,
+      magpiePolicyHash: record.magpiePolicyHash,
+      policyMode: resolved.policy.mode,
+      policyVersion: resolved.policy.version,
       durationMs,
     });
   }
@@ -1154,68 +1302,55 @@ export class JobOrchestrator {
         allowedPublishBranch = issueBranch;
       }
 
-      // Security: always read .github/magpie.yaml from the base/default branch on fork PRs.
-      // For non-fork PRs on an older branch, also read defaultBranch so control-plane reply
-      // policy (in_flight_mode, steer_rules, debounce_ms) stays aligned with webhook.ts and
-      // cannot be downgraded by a stale PR branch.
-      const configRef = isForkPr ? defaultBranch : targetBranch;
-      const [targetMagpieRaw, defaultMagpieRaw] =
-        configRef !== defaultBranch
-          ? await Promise.all([
-              this.deps.github.getFileContent(
-                p.installationId,
-                p.owner,
-                p.repo,
-                MAGPIE_CONFIG_PATH,
-                configRef,
-              ),
-              this.deps.github.getFileContent(
-                p.installationId,
-                p.owner,
-                p.repo,
-                MAGPIE_CONFIG_PATH,
-                defaultBranch,
-              ),
-            ])
-          : [
-              await this.deps.github.getFileContent(
-                p.installationId,
-                p.owner,
-                p.repo,
-                MAGPIE_CONFIG_PATH,
-                defaultBranch,
-              ),
-              null,
-            ];
-
-      const magpieRaw = targetMagpieRaw ?? defaultMagpieRaw;
-      if (magpieRaw === null) {
+      // Resolve policy before touching the Sprite. Centralized mode never reads repository content.
+      const { policy, legacyConfig } = await this.resolveRepoPolicy({
+        installationId: p.installationId,
+        owner: p.owner,
+        repo: p.repo,
+        configRef: targetBranch,
+        defaultBranch,
+        isForkPr,
+      });
+      if (!policy.enabled) {
         throw new Error(
-          `Repository is missing \`${MAGPIE_CONFIG_PATH}\` (merge the Configure Magpie onboarding PR first).`,
+          `Repository ${p.repoFullName} is disabled by Magpie policy (version ${policy.version}). ` +
+            "Re-enable it in the pi-bot control plane to run tasks.",
         );
       }
 
-      const repoConfig = parseMagpieYaml(magpieRaw);
+      // Reply policy (in_flight_mode, steer_rules, debounce_ms) is always resolved from the
+      // base/default branch so it cannot be downgraded by a stale PR branch, while gateway
+      // URL/token/model follow the resolved Magpie policy (ignored in centralized mode).
+      const defaultMagpieRaw = await this.deps.github.getFileContent(
+        p.installationId,
+        p.owner,
+        p.repo,
+        MAGPIE_CONFIG_PATH,
+        defaultBranch,
+      );
       const defaultBranchConfig =
-        configRef !== defaultBranch && defaultMagpieRaw !== null
-          ? parseMagpieYaml(defaultMagpieRaw)
-          : repoConfig;
-      const replyPolicy = defaultBranchConfig.reply ?? repoConfig.reply;
+        defaultMagpieRaw === null ? undefined : parseMagpieYaml(defaultMagpieRaw);
+      const replyPolicy = defaultBranchConfig?.reply ?? legacyConfig?.reply;
       const inFlightMode: InFlightMode =
         replyPolicy?.inFlightMode ?? this.deps.env.inFlightMode;
       const steerRules = replyPolicy?.steerRules;
       const debounceMs = replyPolicy?.debounceMs ?? this.deps.env.debounceMs;
 
-      const gatewayConfig = resolveGatewayConfig(repoConfig, {
-        MAGPIE_GATEWAY_URL: this.deps.env.magpieGatewayUrl,
-        MAGPIE_GATEWAY_API: this.deps.env.magpieGatewayApi,
-      });
-      const gatewayToken = resolveGatewayToken(repoConfig, {
-        MAGPIE_GATEWAY_KEY: this.deps.env.magpieGatewayKey,
+      const { gatewayConfig, gatewayToken } = this.resolvePolicyGateway(policy, legacyConfig);
+      this.logEvent("magpie_policy_resolved", {
+        jobId: job.id,
+        repo: p.repoFullName,
+        mode: policy.mode,
+        policyVersion: policy.version,
+        magpiePolicyHash: policy.fingerprint,
+        model: policy.model,
+        allowedSkills: policy.allowedSkills,
       });
       if (!gatewayToken) {
         throw new Error(
-          `Missing gateway token: configure \`gateway.token\` in \`${MAGPIE_CONFIG_PATH}\` or \`MAGPIE_GATEWAY_KEY\` on pi-bot.`,
+          policy.mode === "centralized"
+            ? "Missing gateway token: set `MAGPIE_GATEWAY_KEY` on pi-bot."
+            : `Missing gateway token: configure \`gateway.token\` in \`${MAGPIE_CONFIG_PATH}\` or \`MAGPIE_GATEWAY_KEY\` on pi-bot.`,
         );
       }
 
@@ -1241,6 +1376,7 @@ export class JobOrchestrator {
         !snapshot ||
         !snapshot.baseCheckpointId ||
         snapshot.runnerHash !== runnerHash ||
+        snapshot.magpiePolicyHash !== policy.fingerprint ||
         snapshot.defaultBranch !== defaultBranch
       ) {
         snapshot = await this.rebuildBaseSnapshot(
@@ -1253,6 +1389,7 @@ export class JobOrchestrator {
           gatewayConfig.baseUrl,
           gatewayToken,
           runnerHash,
+          policy,
         );
       }
 
@@ -1270,6 +1407,7 @@ export class JobOrchestrator {
           gatewayConfig.baseUrl,
           gatewayToken,
           runnerHash,
+          policy,
         );
       }
 
@@ -1286,6 +1424,7 @@ export class JobOrchestrator {
           gatewayConfig.baseUrl,
           gatewayToken,
           runnerHash,
+          policy,
         );
         await sprite.restoreCheckpoint(snapshot.baseCheckpointId);
       }

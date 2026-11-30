@@ -11,9 +11,36 @@ export interface RepoSpriteRecord {
   readonly baseCheckpointId: string;
   readonly repoRev: string;
   readonly magpieLibraryEtag: string;
+  readonly magpiePolicyHash: string;
   readonly runnerHash: string;
   readonly defaultBranch: string;
   readonly updatedAt: string;
+}
+
+/**
+ * Centralized per-repository Magpie policy owned by the pi-bot control plane.
+ * `allowedSkills: null` inherits the global default list; `[]` denies every skill.
+ */
+export interface MagpiePolicyRecord {
+  readonly repoFullName: string;
+  readonly enabled: boolean;
+  readonly modelOverride: string | null;
+  readonly allowedSkills: readonly string[] | null;
+  readonly instructionsActive: string | null;
+  readonly version: number;
+  readonly updatedBy: string;
+  readonly updatedAt: string;
+}
+
+/** Append-only audit trail entry for a policy write. */
+export interface MagpiePolicyAuditRecord {
+  readonly id: number;
+  readonly repoFullName: string;
+  readonly version: number;
+  readonly actor: string;
+  readonly before: MagpiePolicyRecord | null;
+  readonly after: MagpiePolicyRecord;
+  readonly createdAt: string;
 }
 
 export type OnboardingStatus = "open" | "active" | "ignored";
@@ -172,6 +199,39 @@ export interface ThreadRecord {
 
 export interface ControlDbOptions {
   readonly maxAttempts?: number;
+  /** Skip crash-loop recovery; policy tooling must not requeue jobs owned by a live server. */
+  readonly recoverJobs?: boolean;
+}
+
+interface MagpiePolicyRow {
+  readonly repo_full_name: string;
+  readonly enabled: number;
+  readonly model_override: string | null;
+  readonly allowed_skills_json: string | null;
+  readonly instructions_active: string | null;
+  readonly version: number;
+  readonly updated_by: string;
+  readonly updated_at: string;
+}
+
+function rowToMagpiePolicy(row: MagpiePolicyRow): MagpiePolicyRecord {
+  let allowedSkills: readonly string[] | null = null;
+  if (row.allowed_skills_json !== null) {
+    const parsed: unknown = JSON.parse(row.allowed_skills_json);
+    allowedSkills = Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === "string")
+      : [];
+  }
+  return {
+    repoFullName: row.repo_full_name,
+    enabled: row.enabled === 1,
+    modelOverride: row.model_override,
+    allowedSkills,
+    instructionsActive: row.instructions_active,
+    version: row.version,
+    updatedBy: row.updated_by,
+    updatedAt: row.updated_at,
+  };
 }
 
 function parseJobPayload(rawJson: string): JobPayload {
@@ -301,11 +361,36 @@ export class ControlDb {
       CREATE INDEX IF NOT EXISTS idx_jobs_status_repo
         ON jobs (status, repo_full_name, id);
 
+      CREATE TABLE IF NOT EXISTS magpie_policies (
+        repo_full_name TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        model_override TEXT,
+        allowed_skills_json TEXT,
+        instructions_active TEXT,
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_by TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS magpie_policy_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo_full_name TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        before_json TEXT,
+        after_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_magpie_policy_audit_repo
+        ON magpie_policy_audit (repo_full_name, id DESC);
+
       CREATE INDEX IF NOT EXISTS idx_thread_messages_lookup
         ON thread_messages (repo_full_name, issue_number, status, id);
     `);
 
     this.migrateRepoSpritesColumns();
+    this.ensureColumn("repo_sprites", "magpie_policy_hash", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("jobs", "issue_number", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("jobs", "phase", "TEXT NOT NULL DEFAULT 'queued'");
     this.ensureColumn("jobs", "attempt", "INTEGER NOT NULL DEFAULT 0");
@@ -318,6 +403,10 @@ export class ControlDb {
     this.ensureColumn("jobs", "remote_session_id", "TEXT");
     this.ensureColumn("jobs", "callback_token_hash", "TEXT");
     this.ensureColumn("jobs", "dispatch_meta_json", "TEXT");
+
+    if (options.recoverJobs === false) {
+      return;
+    }
 
     const now = new Date().toISOString();
     // Only recover jobs that were running synchronously in-process (`phase != 'dispatched'`).
@@ -405,7 +494,7 @@ export class ControlDb {
     const row = this.db
       .prepare(
         `SELECT repo_full_name, sprite_name, base_checkpoint_id, repo_rev,
-                magpie_library_etag, runner_hash, default_branch, updated_at
+                magpie_library_etag, magpie_policy_hash, runner_hash, default_branch, updated_at
          FROM repo_sprites WHERE repo_full_name = ?`,
       )
       .get(repoFullName) as
@@ -415,6 +504,7 @@ export class ControlDb {
           base_checkpoint_id: string;
           repo_rev: string;
           magpie_library_etag: string;
+          magpie_policy_hash: string;
           runner_hash: string;
           default_branch: string;
           updated_at: string;
@@ -428,14 +518,20 @@ export class ControlDb {
       baseCheckpointId: row.base_checkpoint_id,
       repoRev: row.repo_rev,
       magpieLibraryEtag: row.magpie_library_etag,
+      magpiePolicyHash: row.magpie_policy_hash ?? "",
       runnerHash: row.runner_hash,
       defaultBranch: row.default_branch,
       updatedAt: row.updated_at,
     };
   }
 
-  upsertRepoSprite(record: Omit<RepoSpriteRecord, "updatedAt">): RepoSpriteRecord {
+  upsertRepoSprite(
+    record: Omit<RepoSpriteRecord, "updatedAt" | "magpiePolicyHash"> & {
+      readonly magpiePolicyHash?: string;
+    },
+  ): RepoSpriteRecord {
     const updatedAt = new Date().toISOString();
+    const magpiePolicyHash = record.magpiePolicyHash ?? "";
     const cols = this.db.prepare("PRAGMA table_info(repo_sprites)").all() as Array<{
       name: string;
     }>;
@@ -446,14 +542,15 @@ export class ControlDb {
         .prepare(
           `INSERT INTO repo_sprites (
              repo_full_name, sprite_name, base_checkpoint_id, repo_rev, base_sha,
-             magpie_library_etag, runner_hash, default_branch, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             magpie_library_etag, magpie_policy_hash, runner_hash, default_branch, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(repo_full_name) DO UPDATE SET
              sprite_name = excluded.sprite_name,
              base_checkpoint_id = excluded.base_checkpoint_id,
              repo_rev = excluded.repo_rev,
              base_sha = excluded.base_sha,
              magpie_library_etag = excluded.magpie_library_etag,
+             magpie_policy_hash = excluded.magpie_policy_hash,
              runner_hash = excluded.runner_hash,
              default_branch = excluded.default_branch,
              updated_at = excluded.updated_at`,
@@ -465,6 +562,7 @@ export class ControlDb {
           record.repoRev,
           record.repoRev,
           record.magpieLibraryEtag,
+          magpiePolicyHash,
           record.runnerHash,
           record.defaultBranch,
           updatedAt,
@@ -474,13 +572,14 @@ export class ControlDb {
         .prepare(
           `INSERT INTO repo_sprites (
              repo_full_name, sprite_name, base_checkpoint_id, repo_rev,
-             magpie_library_etag, runner_hash, default_branch, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             magpie_library_etag, magpie_policy_hash, runner_hash, default_branch, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(repo_full_name) DO UPDATE SET
              sprite_name = excluded.sprite_name,
              base_checkpoint_id = excluded.base_checkpoint_id,
              repo_rev = excluded.repo_rev,
              magpie_library_etag = excluded.magpie_library_etag,
+             magpie_policy_hash = excluded.magpie_policy_hash,
              runner_hash = excluded.runner_hash,
              default_branch = excluded.default_branch,
              updated_at = excluded.updated_at`,
@@ -491,12 +590,13 @@ export class ControlDb {
           record.baseCheckpointId,
           record.repoRev,
           record.magpieLibraryEtag,
+          magpiePolicyHash,
           record.runnerHash,
           record.defaultBranch,
           updatedAt,
         );
     }
-    return { ...record, updatedAt };
+    return { ...record, magpiePolicyHash, updatedAt };
   }
 
   clearRepoSprite(repoFullName: string): void {
@@ -1675,6 +1775,138 @@ export class ControlDb {
       lastPublishedUrl,
       updatedAt,
     };
+  }
+
+  getMagpiePolicy(repoFullName: string): MagpiePolicyRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT repo_full_name, enabled, model_override, allowed_skills_json,
+                instructions_active, version, updated_by, updated_at
+         FROM magpie_policies WHERE repo_full_name = ?`,
+      )
+      .get(repoFullName) as MagpiePolicyRow | undefined;
+    return row ? rowToMagpiePolicy(row) : undefined;
+  }
+
+  listMagpiePolicies(): MagpiePolicyRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT repo_full_name, enabled, model_override, allowed_skills_json,
+                instructions_active, version, updated_by, updated_at
+         FROM magpie_policies ORDER BY repo_full_name ASC`,
+      )
+      .all() as unknown as MagpiePolicyRow[];
+    return rows.map(rowToMagpiePolicy);
+  }
+
+  /**
+   * Create or replace a repository policy, bumping its version and appending an audit entry.
+   * The caller is responsible for validating field values before persisting them.
+   */
+  upsertMagpiePolicy(record: {
+    readonly repoFullName: string;
+    readonly enabled: boolean;
+    readonly modelOverride: string | null;
+    readonly allowedSkills: readonly string[] | null;
+    readonly instructionsActive: string | null;
+    readonly updatedBy: string;
+  }): MagpiePolicyRecord {
+    const updatedAt = new Date().toISOString();
+    const previous = this.getMagpiePolicy(record.repoFullName);
+    const version = (previous?.version ?? 0) + 1;
+    const allowedSkillsJson =
+      record.allowedSkills === null ? null : JSON.stringify([...record.allowedSkills]);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO magpie_policies (
+             repo_full_name, enabled, model_override, allowed_skills_json,
+             instructions_active, version, updated_by, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(repo_full_name) DO UPDATE SET
+             enabled = excluded.enabled,
+             model_override = excluded.model_override,
+             allowed_skills_json = excluded.allowed_skills_json,
+             instructions_active = excluded.instructions_active,
+             version = excluded.version,
+             updated_by = excluded.updated_by,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          record.repoFullName,
+          record.enabled ? 1 : 0,
+          record.modelOverride,
+          allowedSkillsJson,
+          record.instructionsActive,
+          version,
+          record.updatedBy,
+          updatedAt,
+        );
+
+      const after: MagpiePolicyRecord = {
+        repoFullName: record.repoFullName,
+        enabled: record.enabled,
+        modelOverride: record.modelOverride,
+        allowedSkills: record.allowedSkills,
+        instructionsActive: record.instructionsActive,
+        version,
+        updatedBy: record.updatedBy,
+        updatedAt,
+      };
+
+      this.db
+        .prepare(
+          `INSERT INTO magpie_policy_audit (
+             repo_full_name, version, actor, before_json, after_json, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.repoFullName,
+          version,
+          record.updatedBy,
+          previous ? JSON.stringify(previous) : null,
+          JSON.stringify(after),
+          updatedAt,
+        );
+
+      this.db.exec("COMMIT");
+      return after;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  listMagpiePolicyAudit(repoFullName: string, limit = 20): MagpiePolicyAuditRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, repo_full_name, version, actor, before_json, after_json, created_at
+         FROM magpie_policy_audit
+         WHERE repo_full_name = ?
+         ORDER BY id DESC
+         LIMIT ?`,
+      )
+      .all(repoFullName, Math.max(1, limit)) as Array<{
+      id: number;
+      repo_full_name: string;
+      version: number;
+      actor: string;
+      before_json: string | null;
+      after_json: string;
+      created_at: string;
+    }>;
+
+    return rows.map((row) => ({
+      id: row.id,
+      repoFullName: row.repo_full_name,
+      version: row.version,
+      actor: row.actor,
+      before: row.before_json ? (JSON.parse(row.before_json) as MagpiePolicyRecord) : null,
+      after: JSON.parse(row.after_json) as MagpiePolicyRecord,
+      createdAt: row.created_at,
+    }));
   }
 
   close(): void {

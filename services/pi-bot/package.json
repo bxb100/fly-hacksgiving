@@ -13,7 +13,8 @@
     "build": "npm run build:tsc && npm run build:runner",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "start": "node dist/server/index.js"
+    "start": "node dist/server/index.js",
+    "policy": "node dist/server/policy-cli.js"
   },
   "dependencies": {
     "@earendil-works/chord": "1.7.0",

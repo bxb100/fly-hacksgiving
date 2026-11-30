@@ -184,6 +184,8 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
       magpieGatewayKey: "sk-magpie-key-sync",
       magpieGatewayApi: undefined,
       magpieDefaultModel: undefined,
+      magpiePolicyMode: "legacy",
+      magpieDefaultSkills: null,
       magpieAgentId: "pi",
       onboardingIncludeToken: true,
       syncPollTickSeconds: 30,
