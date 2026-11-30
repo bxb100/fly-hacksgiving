@@ -23,9 +23,12 @@ description = "Run pi-bot test suite"
 run = "npm test"
 
 [tasks.deploy]
-extends = "fly"
+extends = "deploy"
 description = "Deploy pi-bot as a single-volume Machine"
-run = '{{ vars.resolve_app }}; fly deploy --ha=false -a "$app"'
+usage = '''
+flag "-a --app <app>" help="Fly app name (defaults to tofu output pi_bot_app_name)" env="PI_BOT_APP_NAME"
+'''
+run = '{{ vars.resolve_app }}; fly deploy --ha=false --depot="$usage_depot" -a "$app"'
 
 [tasks.status]
 extends = "fly"

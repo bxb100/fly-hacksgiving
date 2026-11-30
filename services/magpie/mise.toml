@@ -1,6 +1,7 @@
 [tasks.deploy]
+extends = "deploy"
 description = "Deploy Magpie as a single-volume Machine with auto-suspend enabled"
-run = "fly deploy --ha=false"
+run = 'fly deploy --ha=false --depot="$usage_depot"'
 
 [tasks.status]
 description = "Show Machine status and allocated IPs"

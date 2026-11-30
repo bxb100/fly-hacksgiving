@@ -3,6 +3,11 @@ monorepo_root = true
 [monorepo]
 config_roots = ["services/*", "infra"]
 
+[task_templates.deploy]
+usage = '''
+flag "--depot <depot>" help="Use Depot builder (true/false)" default="false"
+'''
+
 [tasks."fly:token:create"]
 description = "Create a Fly org token and print it to stdout"
 usage = '''
@@ -21,7 +26,13 @@ run = 'fly tokens list --scope org -o "${usage_org}"'
 
 [tasks."magpie:deploy"]
 description = "Deploy Magpie to Fly.io"
-depends = ["//services/magpie:deploy"]
+extends = "deploy"
+depends = [
+  { task = "//services/magpie:deploy", args = [
+    "--depot",
+    "{{ usage.depot }}",
+  ] },
+]
 
 [tasks."pi-bot:test"]
 description = "Typecheck, build, and test pi-bot"
@@ -33,4 +44,10 @@ depends = [
 
 [tasks."pi-bot:deploy"]
 description = "Deploy pi-bot to Fly.io"
-depends = ["//services/pi-bot:deploy"]
+extends = "deploy"
+depends = [
+  { task = "//services/pi-bot:deploy", args = [
+    "--depot",
+    "{{ usage.depot }}",
+  ] },
+]
