@@ -8,16 +8,16 @@ reply:
     max_steers_per_turn: 3
   triage:
     enabled: true
+    api: system-one
     model: typesafe/jev-latest
-    api: system-one       # system-one | openai-completions | openai-responses
     timeout_ms: 15000
-    # System One (api: system-one) calibrated routing thresholds only:
-    noul_threshold: 0.5
     min_confidence: 0.6
     min_probability: 0.7
+    noul_threshold: 0.5
 sync:
   interval_minutes: 3
-  library_etag: '"06d616155b0544a6bed94cf611957ee6"'
+  library_etag: '"a1ec837fb6569c874c67176afd9d96d3"'
   instructions_active: smvqrrepo
-  skills: []
-  mcp_tools_hash: 3f0c4fee394fb7cd
+  skills:
+    - gh-stack
+  mcp_tools_hash: a6a90add2dc707b9
