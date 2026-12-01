@@ -4,7 +4,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { createProvider, type Provider } from "@earendil-works/pi-ai/models";
 
-import type { MagpieApiKind, ResolvedGatewayConfig } from "../shared/magpie-config.js";
+import type { MagpieApiKind, ResolvedGatewayConfig } from "../shared/protocol.js";
 
 const API_FACTORIES = {
   "anthropic-messages": anthropicMessagesApi,

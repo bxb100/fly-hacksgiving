@@ -6,9 +6,9 @@ import {
   DEFAULT_MAGPIE_GATEWAY_URL,
   type DecisionApiKind,
   type InFlightMode,
-} from "../shared/magpie-config.js";
+} from "./magpie-config.js";
 import type { AutoPublishMode } from "../shared/protocol.js";
-import { DEFAULT_ASSOCIATIONS } from "../shared/triggers.js";
+import { DEFAULT_ASSOCIATIONS } from "./triggers.js";
 
 export interface BotEnv {
   readonly port: number;

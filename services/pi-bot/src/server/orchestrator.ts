@@ -1,12 +1,31 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { redactSensitiveText } from "../shared/http.js";
-import { MagpieRemoteClient } from "../shared/magpie-client.js";
+import type {
+  RefreshGithubTokenRequestPayload,
+  RequestGithubTokenPermissionsPayload,
+  RunnerTaskPayload,
+  RunnerTaskResult,
+  SteerMessagePayload,
+  TaskCompleteCallbackPayload,
+} from "../shared/protocol.js";
+import {
+  ControlDb,
+  type JobDispatchMeta,
+  type JobPhase,
+  type JobRecord,
+  type MentionJobPayload,
+  type RefreshSnapshotJobPayload,
+  type ThreadMessageRecord,
+} from "./db.js";
+import type { evaluatePermissionDecision } from "./decision.js";
+import type { BotEnv } from "./env.js";
+import {
+  GitHubAppClient,
+  type GitHubReaction,
+  type GitHubReactionTarget,
+  reactionTargetOf,
+} from "./github-app.js";
 import {
   DEFAULT_DEBOUNCE_MS,
   DEFAULT_MAX_STEERS_PER_TURN,
@@ -17,57 +36,23 @@ import {
   parseMagpieYaml,
   resolveGatewayConfig,
   resolveGatewayToken,
-} from "../shared/magpie-config.js";
-import { buildAgentPrompt, buildSteerPrompt } from "../shared/prompts.js";
-import {
-  type GitHubPermissionLevel,
-  type BootstrapRailpackPayload,
-  type MaterializePayload,
-  type MaterializeResult,
-  mergeGithubPermissions,
-  parseGithubPermissionsMap,
-  permissionsAlreadySatisfied,
-  type RefreshGithubTokenRequestPayload,
-  type RequestGithubTokenPermissionsPayload,
-  type RequestGithubTokenPermissionsResponsePayload,
-  type RunnerRunningState,
-  type RunnerTaskPayload,
-  type RunnerTaskResult,
-  type SteerMessagePayload,
-  type TaskCompleteCallbackPayload,
-} from "../shared/protocol.js";
-import {
-  ControlDb,
-  type JobDispatchMeta,
-  type JobPhase,
-  type JobRecord,
-  type MentionJobPayload,
-  type RefreshSnapshotJobPayload,
-  type RepoSpriteRecord,
-  type ThreadMessageRecord,
-} from "./db.js";
-import {
-  evaluatePermissionDecision,
-  findProgrammaticPermissionApproval,
-  type PermissionApprovalMessage,
-  resolveRepoDecisionConfig,
-} from "./decision.js";
-import type { BotEnv } from "./env.js";
-import {
-  GitHubAppClient,
-  type GitHubReaction,
-  type GitHubReactionTarget,
-  reactionTargetOf,
-} from "./github-app.js";
-import {
-  FLY6PN_SETUP_VERSION,
-  installSpriteToolkit,
-  waitForFly6pnReady,
-  type SpriteBackend,
-  type SpriteExecOutput,
-  type SpriteInstance,
-  type SpriteSessionInfo,
+} from "./magpie-config.js";
+import { buildAgentPrompt, buildSteerPrompt } from "./prompts.js";
+import { SpriteRuntime } from "./sprite-runtime.js";
+import type {
+  SpriteBackend,
+  SpriteInstance,
 } from "./sprites.js";
+import {
+  type GithubTokenPermissionRequestResult,
+  type GithubTokenRefreshResult,
+  TaskTokenBroker,
+} from "./token-broker.js";
+
+export type {
+  GithubTokenPermissionRequestResult,
+  GithubTokenRefreshResult,
+};
 
 export interface OrchestratorDeps {
   readonly env: BotEnv;
@@ -82,19 +67,6 @@ export interface OrchestratorDeps {
   readonly evaluatePermissionDecision?: typeof evaluatePermissionDecision;
   readonly permissionRequestMinIntervalMs?: number;
   readonly maxPermissionRequestsPerAttempt?: number;
-}
-
-const DEFAULT_TOKEN_REFRESH_MIN_INTERVAL_MS = 60_000;
-const DEFAULT_MAX_TOKEN_REFRESHES_PER_ATTEMPT = 24;
-const DEFAULT_PERMISSION_REQUEST_MIN_INTERVAL_MS = 5_000;
-const DEFAULT_MAX_PERMISSION_REQUESTS_PER_ATTEMPT = 10;
-
-function defaultTaskPermissions(
-  isReadOnlyTask: boolean,
-): Record<string, GitHubPermissionLevel> {
-  return isReadOnlyTask
-    ? { contents: "read", pull_requests: "read", issues: "read", metadata: "read" }
-    : { contents: "write", pull_requests: "write", issues: "read", metadata: "read" };
 }
 
 function summarizePublicError(message: string, deliveryId: string): string {
@@ -131,60 +103,6 @@ function formatBotComment(result: RunnerTaskResult, deliveryId: string): string 
   return lines.join("\n");
 }
 
-async function writeFileAtomic(targetPath: string, data: Buffer): Promise<void> {
-  const dir = path.dirname(targetPath);
-  await fs.mkdir(dir, { recursive: true });
-  const tmpPath = path.join(
-    dir,
-    `.${path.basename(targetPath)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`,
-  );
-  const handle = await fs.open(tmpPath, "w", 0o600);
-  try {
-    await handle.writeFile(data);
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  await fs.rename(tmpPath, targetPath);
-
-  const dirHandle = await fs.open(dir, "r").catch(() => null);
-  if (dirHandle) {
-    await dirHandle.sync().catch(() => undefined);
-    await dirHandle.close().catch(() => undefined);
-  }
-}
-
-function inspectSqliteFile(
-  filePath: string,
-): { ok: true; userVersion: number } | { ok: false } {
-  try {
-    const db = new DatabaseSync(filePath, { readOnly: true });
-    try {
-      const check = db.prepare("PRAGMA integrity_check").get() as
-        | { integrity_check?: string }
-        | undefined;
-      if (check?.integrity_check !== "ok") {
-        return { ok: false };
-      }
-      const ver = db.prepare("PRAGMA user_version").get() as
-        | { user_version?: number }
-        | undefined;
-      return { ok: true, userVersion: ver?.user_version ?? 0 };
-    } finally {
-      db.close();
-    }
-  } catch {
-    return { ok: false };
-  }
-}
-
-async function removeSqliteSidecars(dbPath: string): Promise<void> {
-  await Promise.all([
-    fs.rm(`${dbPath}-wal`, { force: true }),
-    fs.rm(`${dbPath}-shm`, { force: true }),
-  ]).catch(() => undefined);
-}
-
 interface ActiveTurnHandle {
   readonly jobId: number;
   readonly sprite: SpriteInstance;
@@ -214,93 +132,19 @@ export type TaskCallbackResult =
       readonly error: string;
     };
 
-export type GithubTokenRefreshResult =
-  | {
-      readonly ok: true;
-      readonly token: string;
-      readonly expiresAt?: string;
-    }
-  | {
-      readonly ok: false;
-      readonly statusCode: 401 | 404 | 409 | 429 | 500;
-      readonly error: string;
-    };
-
-export type GithubTokenPermissionRequestResult =
-  | RequestGithubTokenPermissionsResponsePayload
-  | {
-      readonly ok: false;
-      readonly statusCode: 400 | 401 | 404 | 409 | 429 | 500;
-      readonly error: string;
-    };
-
-function hashCallbackToken(token: string): string {
-  return createHash("sha256").update(token).digest("hex");
-}
-
-function verifyCallbackToken(
-  token: string | undefined,
-  expectedHash: string | null,
-): boolean {
-  if (!token || !expectedHash) return false;
-  const actualBuf = Buffer.from(hashCallbackToken(token), "hex");
-  const expectedBuf = Buffer.from(expectedHash, "hex");
-  if (actualBuf.length === 0 || actualBuf.length !== expectedBuf.length) {
-    return false;
-  }
-  return timingSafeEqual(actualBuf, expectedBuf);
-}
-
-function parseMatchingOutputJson(
-  outputBuf: Buffer | null,
-  job: JobRecord,
-  options?: { readonly requireIdentity?: boolean },
-): RunnerTaskResult | null {
-  if (!outputBuf || outputBuf.byteLength === 0) return null;
-  let parsed: RunnerTaskResult;
-  try {
-    parsed = JSON.parse(outputBuf.toString("utf8")) as RunnerTaskResult;
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed.success !== "boolean") {
-    return null;
-  }
-  if (options?.requireIdentity) {
-    if (
-      parsed.deliveryId !== job.deliveryId ||
-      parsed.attempt !== job.attempt ||
-      parsed.jobId !== job.id
-    ) {
-      return null;
-    }
-    return parsed;
-  }
-  if (parsed.deliveryId !== undefined && parsed.deliveryId !== job.deliveryId) {
-    return null;
-  }
-  if (parsed.attempt !== undefined && parsed.attempt !== job.attempt) {
-    return null;
-  }
-  if (parsed.jobId !== undefined && parsed.jobId !== job.id) {
-    return null;
-  }
-  return parsed;
-}
-
 function threadTurnKey(repoFullName: string, issueNumber: number): string {
   return `${repoFullName.toLowerCase()}#${issueNumber}`;
 }
 
 export class JobOrchestrator {
   private readonly deps: OrchestratorDeps;
-  private readonly installToolkit: (sprite: SpriteInstance, runnerPath: string) => Promise<void>;
   private readonly logFn: (msg: string) => void;
+  private readonly runtime: SpriteRuntime;
+  private readonly tokens: TaskTokenBroker;
   private readonly activeWorkers = new Set<Promise<void>>();
   private readonly activeJobAborters = new Map<number, AbortController>();
   private readonly activeTurns = new Map<string, ActiveTurnHandle>();
   private readonly finalizingJobs = new Map<number, Promise<"done" | "failed">>();
-  private readonly ephemeralTaskTokens = new Map<number, Set<string>>();
   private debounceTimer: NodeJS.Timeout | undefined;
   private reconcileTimer: NodeJS.Timeout | undefined;
   private reconciling = false;
@@ -308,8 +152,41 @@ export class JobOrchestrator {
 
   constructor(deps: OrchestratorDeps) {
     this.deps = deps;
-    this.installToolkit = deps.toolkitInstaller ?? installSpriteToolkit;
     this.logFn = deps.log ?? ((msg) => console.log(msg));
+    const logEvent = (event: string, fields: Record<string, unknown>) =>
+      this.logEvent(event, fields);
+
+    this.runtime = new SpriteRuntime({
+      env: deps.env,
+      db: deps.db,
+      github: deps.github,
+      ...(deps.toolkitInstaller ? { toolkitInstaller: deps.toolkitInstaller } : {}),
+      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      logEvent,
+    });
+
+    this.tokens = new TaskTokenBroker({
+      env: deps.env,
+      db: deps.db,
+      github: deps.github,
+      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      logEvent,
+      ...(deps.tokenRefreshMinIntervalMs !== undefined
+        ? { tokenRefreshMinIntervalMs: deps.tokenRefreshMinIntervalMs }
+        : {}),
+      ...(deps.maxTokenRefreshesPerAttempt !== undefined
+        ? { maxTokenRefreshesPerAttempt: deps.maxTokenRefreshesPerAttempt }
+        : {}),
+      ...(deps.evaluatePermissionDecision
+        ? { evaluatePermissionDecision: deps.evaluatePermissionDecision }
+        : {}),
+      ...(deps.permissionRequestMinIntervalMs !== undefined
+        ? { permissionRequestMinIntervalMs: deps.permissionRequestMinIntervalMs }
+        : {}),
+      ...(deps.maxPermissionRequestsPerAttempt !== undefined
+        ? { maxPermissionRequestsPerAttempt: deps.maxPermissionRequestsPerAttempt }
+        : {}),
+    });
   }
 
   private logEvent(
@@ -323,26 +200,6 @@ export class JobOrchestrator {
         event,
         ...fields,
       }),
-    );
-  }
-
-  private trackEphemeralToken(jobId: number, token: string): void {
-    let tokens = this.ephemeralTaskTokens.get(jobId);
-    if (!tokens) {
-      tokens = new Set<string>();
-      this.ephemeralTaskTokens.set(jobId, tokens);
-    }
-    tokens.add(token);
-  }
-
-  private async revokeTrackedTokens(jobId: number): Promise<void> {
-    const tokens = this.ephemeralTaskTokens.get(jobId);
-    if (!tokens) return;
-    this.ephemeralTaskTokens.delete(jobId);
-    await Promise.all(
-      [...tokens].map((token) =>
-        this.deps.github.revokeInstallationToken(token).catch(() => undefined),
-      ),
     );
   }
 
@@ -593,7 +450,7 @@ export class JobOrchestrator {
                 ? await sprite.listSessions().catch(() => null)
                 : null;
             if (sessions !== null) {
-              const liveness = await this.isDispatchedJobAliveOnSprite(
+              const liveness = await this.runtime.isDispatchedJobAlive(
                 sprite,
                 runningJob,
                 sessions,
@@ -749,321 +606,6 @@ export class JobOrchestrator {
     }
   }
 
-  private async computeRunnerHash(): Promise<string> {
-    const runnerBytes = await fs.readFile(this.deps.env.runnerBundlePath);
-    return createHash("sha256")
-      .update(runnerBytes)
-      .update(`fly6pn:${FLY6PN_SETUP_VERSION}`)
-      .digest("hex")
-      .slice(0, 24);
-  }
-
-  private async syncMagpieLibraryToSprite(
-    sprite: SpriteInstance,
-    gatewayUrl: string,
-    gatewayToken: string | undefined,
-  ): Promise<string> {
-    const magpieRoot = "/opt/pi-bot/magpie";
-    await sprite.exec(`rm -rf ${magpieRoot} && mkdir -p ${magpieRoot}/skills`).catch(() => undefined);
-    await sprite.mkdir(`${magpieRoot}/skills`);
-
-    if (!gatewayToken) {
-      await sprite.writeFile(
-        `${magpieRoot}/manifest.json`,
-        JSON.stringify({ etag: "", instructionsActive: "", skills: [] }, null, 2),
-        0o644,
-      );
-      return "";
-    }
-
-    const client = new MagpieRemoteClient({
-      gatewayUrl,
-      token: gatewayToken,
-      ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
-    });
-
-    const lib = await client.fetchLibrary().catch(() => null);
-    if (!lib || lib.notModified) {
-      await sprite.writeFile(
-        `${magpieRoot}/manifest.json`,
-        JSON.stringify({ etag: "", instructionsActive: "", skills: [] }, null, 2),
-        0o644,
-      );
-      return "";
-    }
-
-    const snap = lib.snapshot;
-    if (snap.instructionsText.trim().length > 0) {
-      await sprite.writeFile(`${magpieRoot}/AGENTS.md`, snap.instructionsText, 0o644);
-    }
-
-    const skillMetas: Array<{ name: string; note?: string; path: string }> = [];
-    for (const skill of snap.skills) {
-      const safeName = skill.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const skillDir = `${magpieRoot}/skills/${safeName}`;
-      await sprite.mkdir(skillDir);
-      const execSet = new Set(skill.exec);
-      for (const [relPath, content] of Object.entries(skill.files)) {
-        const cleanRel = path.posix.normalize(relPath).replace(/^\/+/, "");
-        if (!cleanRel || cleanRel === ".." || cleanRel.startsWith("../")) continue;
-        const mode = execSet.has(relPath) ? 0o755 : 0o644;
-        await sprite.writeFile(`${skillDir}/${cleanRel}`, content, mode);
-      }
-      skillMetas.push({
-        name: skill.name,
-        ...(skill.note ? { note: skill.note } : {}),
-        path: skillDir,
-      });
-    }
-
-    await sprite.writeFile(
-      `${magpieRoot}/manifest.json`,
-      JSON.stringify(
-        {
-          etag: snap.etag,
-          instructionsActive: snap.instructionsActive,
-          skills: skillMetas,
-        },
-        null,
-        2,
-      ),
-      0o644,
-    );
-
-    return snap.etag;
-  }
-
-  private async rebuildBaseSnapshot(
-    job: JobRecord,
-    sprite: SpriteInstance,
-    installationId: number,
-    owner: string,
-    repo: string,
-    defaultBranch: string,
-    gatewayUrl: string,
-    gatewayToken: string | undefined,
-    runnerHash: string,
-  ): Promise<RepoSpriteRecord> {
-    const repoFullName = `${owner}/${repo}`;
-    this.setPhase(job, "bootstrap");
-    await this.installToolkit(sprite, this.deps.env.runnerBundlePath);
-
-    const gitIdentity = await this.deps.github.getBotGitIdentity(installationId);
-    const materializePayload: MaterializePayload = {
-      owner,
-      repo,
-      ref: defaultBranch,
-      destDir: "/workspace/repo",
-      gitIdentity,
-    };
-    await sprite.writeFile(
-      "/var/lib/pi-bot/materialize.json",
-      JSON.stringify(materializePayload, null, 2),
-      0o644,
-    );
-
-    const scopedCloneToken = await this.deps.github.createScopedInstallationToken({
-      installationId,
-      repositoryName: repo,
-      permissions: { contents: "read", metadata: "read" },
-    });
-
-    let matExec: SpriteExecOutput;
-    try {
-      matExec = await sprite.exec(
-        'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:$PATH"; node /opt/pi-bot/runner.mjs materialize /var/lib/pi-bot/materialize.json /var/lib/pi-bot/materialize-out.json',
-        {
-          env: { GITHUB_TOKEN: scopedCloneToken.token },
-          timeoutMs: 10 * 60_000,
-        },
-      );
-    } finally {
-      await this.deps.github.revokeInstallationToken(scopedCloneToken.token).catch(() => undefined);
-    }
-    if (matExec.exitCode !== 0) {
-      throw new Error(
-        `Materializing ${repoFullName}@${defaultBranch} via git clone failed (${matExec.exitCode}): ${matExec.stderr || matExec.stdout}`,
-      );
-    }
-    const matOutBuf = await sprite.readFile("/var/lib/pi-bot/materialize-out.json");
-    if (!matOutBuf) {
-      throw new Error("Missing /var/lib/pi-bot/materialize-out.json after materialize");
-    }
-    const matResult = JSON.parse(matOutBuf.toString("utf8")) as MaterializeResult;
-
-    const bootstrapPayload: BootstrapRailpackPayload = {
-      repoDir: "/workspace/repo",
-      outDir: "/opt/pi-bot",
-      runBuild: this.deps.env.railpackRunBuild,
-    };
-    await sprite.writeFile(
-      "/var/lib/pi-bot/bootstrap.json",
-      JSON.stringify(bootstrapPayload, null, 2),
-      0o644,
-    );
-
-    const rpExec = await sprite.exec(
-      'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:$PATH"; node /opt/pi-bot/runner.mjs bootstrap-railpack /var/lib/pi-bot/bootstrap.json /var/lib/pi-bot/bootstrap-out.json',
-      { timeoutMs: 15 * 60_000 },
-    );
-    if (rpExec.exitCode !== 0) {
-      throw new Error(
-        `Railpack bootstrap failed for ${repoFullName} (${rpExec.exitCode}): ${rpExec.stderr || rpExec.stdout}`,
-      );
-    }
-
-    const magpieEtag = await this.syncMagpieLibraryToSprite(sprite, gatewayUrl, gatewayToken);
-    const etagShort = magpieEtag.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "none";
-    await sprite
-      .exec(
-        "rm -rf /var/lib/pi-bot/output.json /var/lib/pi-bot/running.json /var/lib/pi-bot/runner.log /var/lib/pi-bot/session.sqlite /var/lib/pi-bot/session.sqlite-wal /var/lib/pi-bot/session.sqlite-shm /var/lib/pi-bot/task.json /var/lib/pi-bot/steer",
-      )
-      .catch(() => undefined);
-    const checkpointId = await sprite.createCheckpoint(
-      `base:${repoFullName}:${matResult.sha.slice(0, 7)}:${etagShort}`,
-    );
-
-    return this.deps.db.upsertRepoSprite({
-      repoFullName,
-      spriteName: sprite.name,
-      baseCheckpointId: checkpointId,
-      repoRev: matResult.sha,
-      magpieLibraryEtag: magpieEtag,
-      runnerHash,
-      defaultBranch,
-    });
-  }
-
-  private async salvageSpriteSessionBeforeRestore(
-    sprite: SpriteInstance,
-    hostThreadDb: string,
-    repoFullName: string,
-    issueNumber: number,
-  ): Promise<void> {
-    const spriteBuf = await sprite.readFile("/var/lib/pi-bot/session.sqlite").catch(() => null);
-    if (!spriteBuf || spriteBuf.byteLength === 0) return;
-    if (spriteBuf.byteLength > this.deps.env.sessionMaxBytes) {
-      this.logEvent("session_salvage_skipped", {
-        repo: repoFullName,
-        issue: issueNumber,
-        bytes: spriteBuf.byteLength,
-        reason: "exceeds_max_bytes",
-      });
-      return;
-    }
-
-    const tmpFile = path.join(
-      os.tmpdir(),
-      `pi-bot-salvage-${Date.now()}-${Math.random().toString(16).slice(2)}.sqlite`,
-    );
-    try {
-      await fs.writeFile(tmpFile, spriteBuf);
-      const spriteCheck = inspectSqliteFile(tmpFile);
-      if (!spriteCheck.ok) return;
-
-      const hostCheck = inspectSqliteFile(hostThreadDb);
-      if (!hostCheck.ok || spriteCheck.userVersion > hostCheck.userVersion) {
-        await writeFileAtomic(hostThreadDb, spriteBuf);
-        this.deps.db.upsertThread({
-          repoFullName,
-          issueNumber,
-          sessionRevision: spriteCheck.userVersion,
-          sessionBytes: spriteBuf.byteLength,
-        });
-        this.logEvent("session_salvaged", {
-          repo: repoFullName,
-          issue: issueNumber,
-          userVersion: spriteCheck.userVersion,
-          bytes: spriteBuf.byteLength,
-        });
-      }
-    } finally {
-      await fs.rm(tmpFile, { force: true }).catch(() => undefined);
-    }
-  }
-
-  private async readHostSessionForPush(
-    hostThreadDb: string,
-    repoFullName: string,
-    issueNumber: number,
-  ): Promise<{ bytes: Buffer; userVersion: number } | null> {
-    await removeSqliteSidecars(hostThreadDb);
-    let buf: Buffer;
-    try {
-      buf = await fs.readFile(hostThreadDb);
-    } catch {
-      return null;
-    }
-    if (buf.byteLength === 0) return null;
-    if (buf.byteLength > this.deps.env.sessionMaxBytes) {
-      throw new Error(
-        `Session database exceeds PI_BOT_SESSION_MAX_BYTES (${buf.byteLength} > ${this.deps.env.sessionMaxBytes})`,
-      );
-    }
-
-    const check = inspectSqliteFile(hostThreadDb);
-    if (!check.ok) {
-      const quarantined = `${hostThreadDb}.corrupt.${Date.now()}`;
-      await fs.rename(hostThreadDb, quarantined).catch(() => undefined);
-      this.logEvent("session_quarantined", {
-        repo: repoFullName,
-        issue: issueNumber,
-        quarantinedPath: quarantined,
-      });
-      return null;
-    }
-    return { bytes: buf, userVersion: check.userVersion };
-  }
-
-  private async pullAndPersistSession(
-    sprite: SpriteInstance,
-    hostThreadDb: string,
-    repoFullName: string,
-    issueNumber: number,
-    workBranch?: string,
-  ): Promise<void> {
-    const updatedSession = await sprite
-      .readFile("/var/lib/pi-bot/session.sqlite")
-      .catch(() => null);
-    if (!updatedSession || updatedSession.byteLength === 0) return;
-
-    if (updatedSession.byteLength > this.deps.env.sessionMaxBytes) {
-      this.logEvent("session_pull_rejected", {
-        repo: repoFullName,
-        issue: issueNumber,
-        bytes: updatedSession.byteLength,
-      });
-      return;
-    }
-
-    const tmpFile = path.join(
-      os.tmpdir(),
-      `pi-bot-pull-${Date.now()}-${Math.random().toString(16).slice(2)}.sqlite`,
-    );
-    try {
-      await fs.writeFile(tmpFile, updatedSession);
-      const check = inspectSqliteFile(tmpFile);
-      if (!check.ok) {
-        this.logEvent("session_pull_corrupt", {
-          repo: repoFullName,
-          issue: issueNumber,
-        });
-        return;
-      }
-      await writeFileAtomic(hostThreadDb, updatedSession);
-      await removeSqliteSidecars(hostThreadDb);
-      this.deps.db.upsertThread({
-        repoFullName,
-        issueNumber,
-        sessionRevision: check.userVersion,
-        sessionBytes: updatedSession.byteLength,
-        ...(workBranch !== undefined ? { workBranch } : {}),
-      });
-    } finally {
-      await fs.rm(tmpFile, { force: true }).catch(() => undefined);
-    }
-  }
-
   private async processRefreshSnapshotJob(
     job: JobRecord,
     p: RefreshSnapshotJobPayload,
@@ -1091,19 +633,20 @@ export class JobOrchestrator {
     });
 
     const { sprite } = await this.deps.sprites.ensureSprite(p.repoFullName);
-    const runnerHash = await this.computeRunnerHash();
+    const runnerHash = await this.runtime.computeRunnerHash();
 
-    const record = await this.rebuildBaseSnapshot(
+    const record = await this.runtime.rebuildBaseSnapshot({
       job,
       sprite,
-      p.installationId,
-      p.owner,
-      p.repo,
-      p.defaultBranch,
-      gatewayConfig.baseUrl,
+      installationId: p.installationId,
+      owner: p.owner,
+      repo: p.repo,
+      defaultBranch: p.defaultBranch,
+      gatewayUrl: gatewayConfig.baseUrl,
       gatewayToken,
       runnerHash,
-    );
+      onPhase: (j, phase) => this.setPhase(j, phase),
+    });
 
     const durationMs = Date.now() - startedAt;
     this.deps.db.completeJob(job.id, {
@@ -1264,7 +807,7 @@ export class JobOrchestrator {
 
       const hostThreadDb = this.deps.db.threadDbPath(p.owner, p.repo, p.issueNumber);
       if (job.attempt > 1) {
-        await this.salvageSpriteSessionBeforeRestore(
+        await this.runtime.salvageSessionBeforeRestore(
           sprite,
           hostThreadDb,
           p.repoFullName,
@@ -1272,74 +815,20 @@ export class JobOrchestrator {
         );
       }
 
-      const runnerHash = await this.computeRunnerHash();
-      let snapshot = this.deps.db.getRepoSprite(p.repoFullName);
-
-      if (
-        !snapshot ||
-        !snapshot.baseCheckpointId ||
-        snapshot.runnerHash !== runnerHash ||
-        snapshot.defaultBranch !== defaultBranch
-      ) {
-        snapshot = await this.rebuildBaseSnapshot(
-          job,
-          sprite,
-          p.installationId,
-          p.owner,
-          p.repo,
-          defaultBranch,
-          gatewayConfig.baseUrl,
-          gatewayToken,
-          runnerHash,
-        );
-      }
-
-      this.setPhase(job, "sync");
-      const checkpoints = await sprite.listCheckpoints().catch(() => []);
-      const hasCheckpoint = checkpoints.some((cp) => cp.id === snapshot!.baseCheckpointId);
-      if (!hasCheckpoint) {
-        snapshot = await this.rebuildBaseSnapshot(
-          job,
-          sprite,
-          p.installationId,
-          p.owner,
-          p.repo,
-          defaultBranch,
-          gatewayConfig.baseUrl,
-          gatewayToken,
-          runnerHash,
-        );
-      }
-
-      try {
-        await sprite.restoreCheckpoint(snapshot.baseCheckpointId);
-      } catch {
-        snapshot = await this.rebuildBaseSnapshot(
-          job,
-          sprite,
-          p.installationId,
-          p.owner,
-          p.repo,
-          defaultBranch,
-          gatewayConfig.baseUrl,
-          gatewayToken,
-          runnerHash,
-        );
-        await sprite.restoreCheckpoint(snapshot.baseCheckpointId);
-      }
-
-      await waitForFly6pnReady(sprite, gatewayConfig.baseUrl, {
+      const snapshot = await this.runtime.prepareBaseSnapshot({
+        job,
+        sprite,
+        installationId: p.installationId,
+        owner: p.owner,
+        repo: p.repo,
+        defaultBranch,
+        gatewayUrl: gatewayConfig.baseUrl,
+        gatewayToken,
         signal: controller.signal,
+        onPhase: (j, phase) => this.setPhase(j, phase),
       });
 
-      // Clear any stale runtime artifacts that may have leaked into an older base checkpoint.
-      await sprite
-        .exec(
-          "rm -f /var/lib/pi-bot/output.json /var/lib/pi-bot/running.json /var/lib/pi-bot/runner.log /var/lib/pi-bot/session.sqlite /var/lib/pi-bot/session.sqlite-wal /var/lib/pi-bot/session.sqlite-shm",
-        )
-        .catch(() => undefined);
-
-      const hostSession = await this.readHostSessionForPush(
+      const hostSession = await this.runtime.readHostSessionForPush(
         hostThreadDb,
         p.repoFullName,
         p.issueNumber,
@@ -1411,14 +900,14 @@ export class JobOrchestrator {
 
       const gitIdentity = await this.deps.github.getBotGitIdentity(p.installationId);
       const useAsyncDispatch = this.shouldUseAsyncDispatch(sprite);
-      const callbackToken = useAsyncDispatch ? randomBytes(32).toString("hex") : undefined;
+      const callbackCreds = useAsyncDispatch ? this.tokens.issueCallbackToken() : undefined;
       const isReadOnlyTask = isForkPr || allowedPublishBranch === null;
-      const initialPermissions = defaultTaskPermissions(isReadOnlyTask);
-      const scopedTaskToken = await this.deps.github.createScopedInstallationToken({
+      const initialToken = await this.tokens.mintInitialTaskToken({
         installationId: p.installationId,
         repositoryName: p.repo,
-        permissions: initialPermissions,
+        isReadOnlyTask,
       });
+
       const taskPayload: RunnerTaskPayload = {
         outputPath: "/var/lib/pi-bot/output.json",
         ...(useAsyncDispatch ? { runningStatePath: "/var/lib/pi-bot/running.json" } : {}),
@@ -1441,8 +930,8 @@ export class JobOrchestrator {
         timeoutSeconds: this.deps.env.idleTimeoutSeconds,
         idleTimeoutSeconds: this.deps.env.idleTimeoutSeconds,
         maxRuntimeSeconds: this.deps.env.maxRuntimeSeconds,
-        ...(scopedTaskToken.expiresAt ? { githubTokenExpiresAt: scopedTaskToken.expiresAt } : {}),
-        githubTokenPermissions: initialPermissions,
+        ...(initialToken.expiresAt ? { githubTokenExpiresAt: initialToken.expiresAt } : {}),
+        githubTokenPermissions: initialToken.permissions,
         maxTurns: this.deps.env.maxTurns,
         autoPublish: this.deps.env.botAutoPublish,
         gateway: gatewayConfig,
@@ -1471,7 +960,7 @@ export class JobOrchestrator {
         );
       } catch (writeError) {
         await this.deps.github
-          .revokeInstallationToken(scopedTaskToken.token)
+          .revokeInstallationToken(initialToken.token)
           .catch(() => undefined);
         throw writeError;
       }
@@ -1481,7 +970,7 @@ export class JobOrchestrator {
         ...claimedRequests.map((r) => r.actor.trim().toLowerCase()),
       ]);
 
-      if (useAsyncDispatch && callbackToken) {
+      if (useAsyncDispatch && callbackCreds) {
         const dispatchLeaseSeconds = Math.max(
           this.deps.env.jobLeaseSeconds,
           this.deps.env.idleTimeoutSeconds + 180,
@@ -1500,12 +989,12 @@ export class JobOrchestrator {
           steersInjected: 0,
           startedAtMs: startedAt,
           isReadOnlyTask,
-          grantedPermissions: initialPermissions,
+          grantedPermissions: initialToken.permissions,
         };
 
         this.deps.db.markJobDispatched(job.id, {
           remoteSessionId: "starting",
-          callbackTokenHash: hashCallbackToken(callbackToken),
+          callbackTokenHash: callbackCreds.hash,
           dispatchMeta,
           leaseSeconds: dispatchLeaseSeconds,
         });
@@ -1521,16 +1010,16 @@ export class JobOrchestrator {
               cwd: "/workspace/repo",
               env: {
                 MAGPIE_GATEWAY_KEY: gatewayToken,
-                GITHUB_TOKEN: scopedTaskToken.token,
+                GITHUB_TOKEN: initialToken.token,
                 SPRITES_GITHUB_GATEWAY_URL: this.deps.env.spritesGithubGatewayUrl,
-                PI_BOT_CALLBACK_TOKEN: callbackToken,
+                PI_BOT_CALLBACK_TOKEN: callbackCreds.raw,
               },
               maxRunAfterDisconnect,
               signal: controller.signal,
             },
           );
           this.deps.db.setJobRemoteSessionId(job.id, sessionId);
-          this.trackEphemeralToken(job.id, scopedTaskToken.token);
+          this.tokens.track(job.id, initialToken.token);
           this.logEvent("job_dispatched", {
             jobId: job.id,
             deliveryId: p.deliveryId,
@@ -1542,7 +1031,7 @@ export class JobOrchestrator {
           return;
         } catch (dispatchError) {
           await this.deps.github
-            .revokeInstallationToken(scopedTaskToken.token)
+            .revokeInstallationToken(initialToken.token)
             .catch(() => undefined);
           throw dispatchError;
         }
@@ -1570,7 +1059,7 @@ export class JobOrchestrator {
             cwd: "/workspace/repo",
             env: {
               MAGPIE_GATEWAY_KEY: gatewayToken,
-              GITHUB_TOKEN: scopedTaskToken.token,
+              GITHUB_TOKEN: initialToken.token,
               SPRITES_GITHUB_GATEWAY_URL: this.deps.env.spritesGithubGatewayUrl,
             },
             ...(this.deps.env.maxRuntimeSeconds > 0
@@ -1583,7 +1072,7 @@ export class JobOrchestrator {
         if (this.activeTurns.get(turnKey) === activeTurn) {
           this.activeTurns.delete(turnKey);
         }
-        await this.pullAndPersistSession(
+        await this.runtime.pullAndPersistSession(
           sprite,
           hostThreadDb,
           p.repoFullName,
@@ -1591,7 +1080,7 @@ export class JobOrchestrator {
           allowedPublishBranch ?? undefined,
         );
         await this.deps.github
-          .revokeInstallationToken(scopedTaskToken.token)
+          .revokeInstallationToken(initialToken.token)
           .catch(() => undefined);
       }
 
@@ -1602,7 +1091,7 @@ export class JobOrchestrator {
 
       const outputBuf = await sprite.readFile("/var/lib/pi-bot/output.json");
       const taskResult: RunnerTaskResult =
-        parseMatchingOutputJson(outputBuf, job) ?? {
+        this.runtime.parseMatchingOutput(outputBuf, job) ?? {
           success: false,
           response: execResult.stderr || execResult.stdout || "Runner exited without output",
           error: execResult.stderr || execResult.stdout || "Runner exited without output",
@@ -1800,7 +1289,7 @@ export class JobOrchestrator {
       return { ok: false, statusCode: 404, error: "Job not found" };
     }
 
-    if (!verifyCallbackToken(bearerToken, job.callbackTokenHash)) {
+    if (!this.tokens.verifyCallbackToken(bearerToken, job.callbackTokenHash)) {
       return { ok: false, statusCode: 401, error: "Unauthorized" };
     }
 
@@ -1831,424 +1320,14 @@ export class JobOrchestrator {
     payload: RefreshGithubTokenRequestPayload,
     bearerToken: string | undefined,
   ): Promise<GithubTokenRefreshResult> {
-    const job = this.deps.db.getJob(payload.jobId);
-    if (!job || job.payload.kind !== "mention") {
-      return { ok: false, statusCode: 404, error: "Job not found" };
-    }
-
-    if (!verifyCallbackToken(bearerToken, job.callbackTokenHash)) {
-      return { ok: false, statusCode: 401, error: "Unauthorized" };
-    }
-
-    if (
-      job.status !== "running" ||
-      job.phase !== "dispatched" ||
-      job.attempt !== payload.attempt ||
-      job.deliveryId !== payload.deliveryId
-    ) {
-      return {
-        ok: false,
-        statusCode: 409,
-        error: "Job attempt mismatch or not dispatched",
-      };
-    }
-
-    const nowMs = Date.now();
-    const meta = job.dispatchMeta;
-    const startedAtMs =
-      meta?.startedAtMs ??
-      (Number.isFinite(Date.parse(job.createdAt)) ? Date.parse(job.createdAt) : nowMs);
-    if (
-      this.deps.env.maxRuntimeSeconds > 0 &&
-      nowMs - startedAtMs >= this.deps.env.maxRuntimeSeconds * 1000
-    ) {
-      return {
-        ok: false,
-        statusCode: 409,
-        error: "Job exceeded max runtime",
-      };
-    }
-
-    const maxRefreshes =
-      this.deps.maxTokenRefreshesPerAttempt ?? DEFAULT_MAX_TOKEN_REFRESHES_PER_ATTEMPT;
-    const refreshCount = meta?.tokenRefreshCount ?? 0;
-    if (refreshCount >= maxRefreshes) {
-      return {
-        ok: false,
-        statusCode: 409,
-        error: "Token refresh limit exceeded",
-      };
-    }
-
-    const minIntervalMs =
-      this.deps.tokenRefreshMinIntervalMs ?? DEFAULT_TOKEN_REFRESH_MIN_INTERVAL_MS;
-    if (
-      meta?.lastTokenRefreshAtMs !== undefined &&
-      nowMs - meta.lastTokenRefreshAtMs < minIntervalMs
-    ) {
-      return {
-        ok: false,
-        statusCode: 429,
-        error: "Token refresh rate limit exceeded",
-      };
-    }
-
-    const p = job.payload;
-    const isReadOnlyTask =
-      meta?.isReadOnlyTask ??
-      (meta?.allowedPublishBranch === null);
-    const activePermissions =
-      meta?.grantedPermissions ?? defaultTaskPermissions(isReadOnlyTask);
-    try {
-      const fresh = await this.deps.github.createScopedInstallationToken({
-        installationId: p.installationId,
-        repositoryName: p.repo,
-        permissions: activePermissions,
-      });
-      this.trackEphemeralToken(job.id, fresh.token);
-      const latestMeta = this.deps.db.getJob(job.id)?.dispatchMeta ?? meta;
-      if (latestMeta) {
-        this.deps.db.updateJobDispatchMeta(job.id, {
-          ...latestMeta,
-          tokenRefreshCount: (latestMeta.tokenRefreshCount ?? 0) + 1,
-          lastTokenRefreshAtMs: Date.now(),
-        });
-      }
-      this.deps.db.renewLease(
-        job.id,
-        Math.max(this.deps.env.jobLeaseSeconds, this.deps.env.idleTimeoutSeconds + 180),
-      );
-      this.logEvent("github_token_refreshed", {
-        jobId: job.id,
-        attempt: job.attempt,
-        deliveryId: p.deliveryId,
-        repo: p.repoFullName,
-        readOnly: isReadOnlyTask,
-        ...(fresh.expiresAt ? { expiresAt: fresh.expiresAt } : {}),
-      });
-      return {
-        ok: true,
-        token: fresh.token,
-        ...(fresh.expiresAt ? { expiresAt: fresh.expiresAt } : {}),
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.logEvent("github_token_refresh_failed", {
-        jobId: job.id,
-        attempt: job.attempt,
-        deliveryId: p.deliveryId,
-        repo: p.repoFullName,
-        error: redactSensitiveText(message),
-      });
-      return {
-        ok: false,
-        statusCode: 500,
-        error: "Failed to mint a replacement GitHub token",
-      };
-    }
+    return await this.tokens.handleRefresh(payload, bearerToken);
   }
 
   async handleRequestGithubTokenPermissions(
     payload: RequestGithubTokenPermissionsPayload,
     bearerToken: string | undefined,
   ): Promise<GithubTokenPermissionRequestResult> {
-    const job = this.deps.db.getJob(payload.jobId);
-    if (!job || job.payload.kind !== "mention") {
-      return { ok: false, statusCode: 404, error: "Job not found" };
-    }
-
-    if (!verifyCallbackToken(bearerToken, job.callbackTokenHash)) {
-      return { ok: false, statusCode: 401, error: "Unauthorized" };
-    }
-
-    if (
-      job.status !== "running" ||
-      job.phase !== "dispatched" ||
-      job.attempt !== payload.attempt ||
-      job.deliveryId !== payload.deliveryId
-    ) {
-      return {
-        ok: false,
-        statusCode: 409,
-        error: "Job attempt mismatch or not dispatched",
-      };
-    }
-
-    const requestedPermissions = parseGithubPermissionsMap(payload.permissions);
-    const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
-    if (!requestedPermissions || reason.length === 0 || reason.length > 2000) {
-      return {
-        ok: false,
-        statusCode: 400,
-        error: "Invalid permissions map or reason",
-      };
-    }
-
-    const nowMs = Date.now();
-    const meta = job.dispatchMeta;
-    const startedAtMs =
-      meta?.startedAtMs ??
-      (Number.isFinite(Date.parse(job.createdAt)) ? Date.parse(job.createdAt) : nowMs);
-    if (
-      this.deps.env.maxRuntimeSeconds > 0 &&
-      nowMs - startedAtMs >= this.deps.env.maxRuntimeSeconds * 1000
-    ) {
-      return {
-        ok: false,
-        statusCode: 409,
-        error: "Job exceeded max runtime",
-      };
-    }
-
-    const isReadOnlyTask =
-      meta?.isReadOnlyTask ??
-      (meta?.allowedPublishBranch === null);
-    const currentPermissions =
-      meta?.grantedPermissions ?? defaultTaskPermissions(isReadOnlyTask);
-
-    if (permissionsAlreadySatisfied(currentPermissions, requestedPermissions)) {
-      return {
-        ok: true,
-        approved: true,
-        via: "already_granted",
-        permissions: currentPermissions,
-        reason: "Requested permissions are already granted for this task.",
-      };
-    }
-
-    const maxRequests =
-      this.deps.maxPermissionRequestsPerAttempt ?? DEFAULT_MAX_PERMISSION_REQUESTS_PER_ATTEMPT;
-    const requestCount = meta?.permissionRequestCount ?? 0;
-    if (requestCount >= maxRequests) {
-      return {
-        ok: false,
-        statusCode: 409,
-        error: "Permission request limit exceeded for this attempt",
-      };
-    }
-
-    const minIntervalMs =
-      this.deps.permissionRequestMinIntervalMs ?? DEFAULT_PERMISSION_REQUEST_MIN_INTERVAL_MS;
-    if (
-      meta?.lastPermissionRequestAtMs !== undefined &&
-      nowMs - meta.lastPermissionRequestAtMs < minIntervalMs
-    ) {
-      return {
-        ok: false,
-        statusCode: 429,
-        error: "Permission request rate limit exceeded",
-      };
-    }
-
-    const p = job.payload;
-    const claimed = this.deps.db.listClaimedThreadMessagesForJob(job.id);
-    const steered =
-      meta?.steeredDeliveryIds && meta.steeredDeliveryIds.length > 0
-        ? this.deps.db.listThreadMessagesByDeliveryIds(meta.steeredDeliveryIds)
-        : [];
-    const seenDeliveries = new Set<string>();
-    const turnMessages: PermissionApprovalMessage[] = [];
-    for (const msg of [...claimed.requests, ...steered]) {
-      if (seenDeliveries.has(msg.deliveryId)) continue;
-      seenDeliveries.add(msg.deliveryId);
-      turnMessages.push({
-        actor: msg.actor,
-        body: msg.rawBody || msg.userPrompt,
-        createdAt: msg.createdAt,
-      });
-    }
-    if (turnMessages.length === 0) {
-      turnMessages.push({
-        actor: p.actor,
-        body: p.userPrompt,
-        createdAt: job.createdAt,
-      });
-    }
-
-    const recordPermissionAttempt = (
-      nextGranted?: Readonly<Record<string, GitHubPermissionLevel>>,
-    ): void => {
-      const latestMeta = this.deps.db.getJob(job.id)?.dispatchMeta ?? meta;
-      if (!latestMeta) return;
-      this.deps.db.updateJobDispatchMeta(job.id, {
-        ...latestMeta,
-        permissionRequestCount: (latestMeta.permissionRequestCount ?? 0) + 1,
-        lastPermissionRequestAtMs: Date.now(),
-        ...(nextGranted ? { grantedPermissions: nextGranted } : {}),
-      });
-    };
-
-    const prog = findProgrammaticPermissionApproval(turnMessages);
-    let via: "programmatic" | "decision_model";
-    let approvalReason: string;
-
-    if (prog.approved) {
-      via = "programmatic";
-      approvalReason = `Programmatic approval matched (${prog.matchedPhrase ?? "approval"}) from @${prog.matchedActor ?? p.actor}.`;
-    } else {
-      const defaultBranch =
-        meta?.defaultBranch ??
-        (await this.deps.github
-          .getRepositoryDefaultBranch(p.installationId, p.owner, p.repo)
-          .catch(() => "main"));
-      let defaultBranchConfig: MagpieRepoConfig | undefined;
-      try {
-        const rawConfig = await this.deps.github.getFileContent(
-          p.installationId,
-          p.owner,
-          p.repo,
-          MAGPIE_CONFIG_PATH,
-          defaultBranch,
-        );
-        if (rawConfig !== null) {
-          defaultBranchConfig = parseMagpieYaml(rawConfig);
-        }
-      } catch {
-        defaultBranchConfig = undefined;
-      }
-
-      const decisionConfig = resolveRepoDecisionConfig(
-        defaultBranchConfig,
-        this.deps.env,
-        this.deps.fetchImpl,
-      );
-      if (!decisionConfig) {
-        recordPermissionAttempt();
-        this.logEvent("github_token_permission_denied", {
-          jobId: job.id,
-          attempt: job.attempt,
-          deliveryId: p.deliveryId,
-          repo: p.repoFullName,
-          requestedPermissions,
-          reason: "decision_unconfigured_or_disabled",
-        });
-        return {
-          ok: true,
-          approved: false,
-          reason:
-            "No explicit programmatic approval found and the decision model is not configured or is disabled.",
-          hint: "Ask an authorized user in this thread to reply with `agree to appeal` or `授权` to grant the requested permissions, then retry.",
-        };
-      }
-
-      const recentComments = await this.deps.github
-        .listRecentIssueComments(p.installationId, p.owner, p.repo, p.issueNumber, { limit: 8 })
-        .then((items) =>
-          items.map((c) => ({
-            actor: c.author,
-            isBot: c.isBot,
-            body: c.body,
-            ...(c.createdAt ? { createdAt: c.createdAt } : {}),
-          })),
-        )
-        .catch(() => []);
-
-      const decide = this.deps.evaluatePermissionDecision ?? evaluatePermissionDecision;
-      const decisionResult = await decide(
-        {
-          repoFullName: p.repoFullName,
-          issueNumber: p.issueNumber,
-          isPullRequest: p.isPullRequest,
-          isForkPr: isReadOnlyTask && meta?.allowedPublishBranch === null && p.isPullRequest,
-          title: p.title,
-          ...(p.issueBody.trim().length > 0 ? { issueBody: p.issueBody } : {}),
-          actor: p.actor,
-          currentPermissions,
-          requestedPermissions,
-          reason,
-          turnMessages,
-          ...(recentComments.length > 0 ? { recentComments } : {}),
-        },
-        decisionConfig,
-      );
-
-      if (decisionResult.decision !== "allow") {
-        recordPermissionAttempt();
-        this.logEvent("github_token_permission_denied", {
-          jobId: job.id,
-          attempt: job.attempt,
-          deliveryId: p.deliveryId,
-          repo: p.repoFullName,
-          requestedPermissions,
-          api: decisionResult.api,
-          model: decisionResult.model,
-          rawChoice: decisionResult.rawChoice ?? decisionResult.decision,
-          ...(decisionResult.confidence !== undefined
-            ? { confidence: decisionResult.confidence }
-            : {}),
-          ...(decisionResult.probability !== undefined
-            ? { probability: decisionResult.probability }
-            : {}),
-          ...(decisionResult.noulProbability !== undefined
-            ? { noulProbability: decisionResult.noulProbability }
-            : {}),
-          reason: decisionResult.reason ?? "denied_by_decision_model",
-        });
-        return {
-          ok: true,
-          approved: false,
-          reason:
-            decisionResult.reason ??
-            "Permission escalation denied by decision model.",
-          hint: "Ask an authorized user in this thread to reply with `agree to appeal` or `授权` (or explicitly confirm the requested GitHub action), then retry.",
-        };
-      }
-
-      via = "decision_model";
-      approvalReason = decisionResult.reason ?? "Approved by decision model.";
-    }
-
-    const mergedPermissions = mergeGithubPermissions(currentPermissions, requestedPermissions);
-    try {
-      const fresh = await this.deps.github.createScopedInstallationToken({
-        installationId: p.installationId,
-        repositoryName: p.repo,
-        permissions: mergedPermissions,
-      });
-      this.trackEphemeralToken(job.id, fresh.token);
-      recordPermissionAttempt(mergedPermissions);
-      this.deps.db.renewLease(
-        job.id,
-        Math.max(this.deps.env.jobLeaseSeconds, this.deps.env.idleTimeoutSeconds + 180),
-      );
-      this.logEvent("github_token_permission_granted", {
-        jobId: job.id,
-        attempt: job.attempt,
-        deliveryId: p.deliveryId,
-        repo: p.repoFullName,
-        via,
-        permissions: mergedPermissions,
-        ...(fresh.expiresAt ? { expiresAt: fresh.expiresAt } : {}),
-      });
-      return {
-        ok: true,
-        approved: true,
-        via,
-        token: fresh.token,
-        ...(fresh.expiresAt ? { expiresAt: fresh.expiresAt } : {}),
-        permissions: mergedPermissions,
-        reason: approvalReason,
-      };
-    } catch (error) {
-      recordPermissionAttempt();
-      const message = redactSensitiveText(
-        error instanceof Error ? error.message : String(error),
-      );
-      this.logEvent("github_token_permission_mint_failed", {
-        jobId: job.id,
-        attempt: job.attempt,
-        deliveryId: p.deliveryId,
-        repo: p.repoFullName,
-        requestedPermissions: mergedPermissions,
-        error: message,
-      });
-      return {
-        ok: true,
-        approved: false,
-        reason: `Failed to mint elevated GitHub token (the GitHub App installation may not have the requested permissions enabled): ${message.slice(0, 240)}`,
-        hint: "Inform the user that the GitHub App installation lacks the requested repository permissions.",
-      };
-    }
+    return await this.tokens.handlePermissionRequest(payload, bearerToken);
   }
 
   async finalizeDispatchedJob(
@@ -2279,7 +1358,7 @@ export class JobOrchestrator {
       const hostThreadDb = this.deps.db.threadDbPath(p.owner, p.repo, p.issueNumber);
 
       const { sprite } = await this.deps.sprites.ensureSprite(p.repoFullName);
-      await this.pullAndPersistSession(
+      await this.runtime.pullAndPersistSession(
         sprite,
         hostThreadDb,
         p.repoFullName,
@@ -2288,13 +1367,15 @@ export class JobOrchestrator {
       );
 
       const outputBuf = await sprite.readFile("/var/lib/pi-bot/output.json").catch(() => null);
-      const parsedOutput = parseMatchingOutputJson(outputBuf, job, { requireIdentity: true });
+      const parsedOutput = this.runtime.parseMatchingOutput(outputBuf, job, {
+        requireIdentity: true,
+      });
       let fallbackError =
         options.exitCode !== undefined
           ? `Runner exited with code ${options.exitCode} without matching output`
           : "Runner exited without matching output";
       if (!parsedOutput) {
-        const logTail = await this.readRunnerLogTail(sprite);
+        const logTail = await this.runtime.readRunnerLogTail(sprite);
         if (logTail) {
           fallbackError = `${fallbackError}: ${logTail}`;
         }
@@ -2305,7 +1386,7 @@ export class JobOrchestrator {
         error: fallbackError,
       };
 
-      await this.revokeTrackedTokens(job.id);
+      await this.tokens.revokeForJob(job.id);
 
       const claimed = this.deps.db.listClaimedThreadMessagesForJob(job.id);
       const startedAtMs =
@@ -2382,101 +1463,41 @@ export class JobOrchestrator {
     );
   }
 
-  private async readMatchingRunningState(
-    sprite: SpriteInstance,
-    job: JobRecord,
-  ): Promise<RunnerRunningState | null> {
-    const buf = await sprite.readFile("/var/lib/pi-bot/running.json").catch(() => null);
-    if (!buf || buf.byteLength === 0) return null;
-    let parsed: RunnerRunningState;
-    try {
-      parsed = JSON.parse(buf.toString("utf8")) as RunnerRunningState;
-    } catch {
-      return null;
+  private async recoverDispatchedJob(input: {
+    readonly job: JobRecord;
+    readonly p: MentionJobPayload;
+    readonly sprite: SpriteInstance;
+    readonly reason: "lease_expired" | "session_exited_without_output";
+    readonly failurePrefix: string;
+  }): Promise<void> {
+    const { job, p, sprite, reason, failurePrefix } = input;
+    const hostThreadDb = this.deps.db.threadDbPath(p.owner, p.repo, p.issueNumber);
+    await this.runtime.salvageSessionBeforeRestore(
+      sprite,
+      hostThreadDb,
+      p.repoFullName,
+      p.issueNumber,
+    );
+    await this.tokens.revokeForJob(job.id);
+
+    const logTail = await this.runtime.readRunnerLogTail(sprite);
+    if (job.attempt >= this.deps.db.maxAttempts) {
+      await this.failDispatchedJobWithComment(
+        job,
+        p,
+        `${failurePrefix}${logTail ? `: ${logTail}` : ""}`,
+      );
+    } else {
+      this.deps.db.markJobInterrupted(job.id);
     }
-    if (
-      !parsed ||
-      parsed.jobId !== job.id ||
-      parsed.attempt !== job.attempt ||
-      parsed.deliveryId !== job.deliveryId ||
-      typeof parsed.pid !== "number" ||
-      !Number.isInteger(parsed.pid) ||
-      parsed.pid <= 0
-    ) {
-      return null;
-    }
-    return parsed;
-  }
-
-  private async isDispatchedJobAliveOnSprite(
-    sprite: SpriteInstance,
-    job: JobRecord,
-    sessions: readonly SpriteSessionInfo[] | null,
-  ): Promise<{
-    readonly alive: boolean;
-    readonly sessionPresent: boolean;
-    readonly pid?: number;
-    readonly lastProgressAtMs?: number;
-  }> {
-    const targetSessionId = job.remoteSessionId ? String(job.remoteSessionId) : null;
-    const session =
-      sessions && targetSessionId
-        ? sessions.find((s) => String(s.id) === targetSessionId)
-        : undefined;
-    const sessionPresent = Boolean(session);
-
-    const runningState = await this.readMatchingRunningState(sprite, job);
-    const progressRaw = runningState?.lastProgressAt ?? runningState?.startedAt;
-    const progressMs = progressRaw ? Date.parse(progressRaw) : Number.NaN;
-    const lastProgressAtMs = Number.isFinite(progressMs) ? progressMs : undefined;
-
-    if (session?.isActive) {
-      return {
-        alive: true,
-        sessionPresent: true,
-        ...(runningState ? { pid: runningState.pid } : {}),
-        ...(lastProgressAtMs !== undefined ? { lastProgressAtMs } : {}),
-      };
-    }
-
-    if (runningState) {
-      const probe = await sprite.exec(`kill -0 ${runningState.pid}`).catch(() => null);
-      if (probe && probe.exitCode === 0) {
-        return {
-          alive: true,
-          sessionPresent,
-          pid: runningState.pid,
-          ...(lastProgressAtMs !== undefined ? { lastProgressAtMs } : {}),
-        };
-      }
-      return {
-        alive: false,
-        sessionPresent,
-        pid: runningState.pid,
-        ...(lastProgressAtMs !== undefined ? { lastProgressAtMs } : {}),
-      };
-    }
-
-    if (sessionPresent) {
-      const startedAtMs =
-        job.dispatchMeta?.startedAtMs ??
-        (Number.isFinite(Date.parse(job.updatedAt)) ? Date.parse(job.updatedAt) : Date.now());
-      if (Date.now() - startedAtMs < 30_000) {
-        return { alive: true, sessionPresent: true };
-      }
-    }
-
-    return { alive: false, sessionPresent };
-  }
-
-  private async readRunnerLogTail(
-    sprite: SpriteInstance,
-    maxBytes = 2048,
-  ): Promise<string> {
-    const buf = await sprite.readFile("/var/lib/pi-bot/runner.log").catch(() => null);
-    if (!buf || buf.byteLength === 0) return "";
-    const sliced = buf.byteLength > maxBytes ? buf.subarray(buf.byteLength - maxBytes) : buf;
-    return redactSensitiveText(sliced.toString("utf8").trim());
+    this.logEvent("dispatched_job_reconciled", {
+      jobId: job.id,
+      deliveryId: p.deliveryId,
+      repo: p.repoFullName,
+      reason,
+      ...(logTail ? { runnerLogTail: logTail } : {}),
+    });
+    this.kick();
   }
 
   async reconcileDispatchedJobs(): Promise<void> {
@@ -2503,7 +1524,7 @@ export class JobOrchestrator {
 
         // Always check for a matching completed output first before inspecting liveness.
         const initialOutputBuf = await sprite.readFile("/var/lib/pi-bot/output.json").catch(() => null);
-        const initialMatched = parseMatchingOutputJson(initialOutputBuf, job, {
+        const initialMatched = this.runtime.parseMatchingOutput(initialOutputBuf, job, {
           requireIdentity: true,
         });
         if (initialMatched) {
@@ -2521,7 +1542,7 @@ export class JobOrchestrator {
           continue;
         }
 
-        const liveness = await this.isDispatchedJobAliveOnSprite(sprite, job, sessions);
+        const liveness = await this.runtime.isDispatchedJobAlive(sprite, job, sessions);
         if (liveness.alive && !leaseExpired) {
           continue;
         }
@@ -2560,71 +1581,33 @@ export class JobOrchestrator {
           if (liveness.pid) {
             await sprite.exec(`kill -TERM ${liveness.pid}`).catch(() => undefined);
           }
-          const hostThreadDb = this.deps.db.threadDbPath(p.owner, p.repo, p.issueNumber);
-          await this.salvageSpriteSessionBeforeRestore(
+          await this.recoverDispatchedJob({
+            job,
+            p,
             sprite,
-            hostThreadDb,
-            p.repoFullName,
-            p.issueNumber,
-          );
-          await this.revokeTrackedTokens(job.id);
-
-          const logTail = await this.readRunnerLogTail(sprite);
-          if (job.attempt >= this.deps.db.maxAttempts) {
-            await this.failDispatchedJobWithComment(
-              job,
-              p,
-              `Remote Sprite session exceeded lease timeout${logTail ? `: ${logTail}` : ""}`,
-            );
-          } else {
-            this.deps.db.markJobInterrupted(job.id);
-          }
-          this.logEvent("dispatched_job_reconciled", {
-            jobId: job.id,
-            deliveryId: p.deliveryId,
-            repo: p.repoFullName,
             reason: "lease_expired",
-            ...(logTail ? { runnerLogTail: logTail } : {}),
+            failurePrefix: "Remote Sprite session exceeded lease timeout",
           });
-          this.kick();
           continue;
         }
 
         // Session/process is not alive; double-check output.json in case it completed during the liveness probe.
         const outputBuf = await sprite.readFile("/var/lib/pi-bot/output.json").catch(() => null);
-        const matched = parseMatchingOutputJson(outputBuf, job, { requireIdentity: true });
+        const matched = this.runtime.parseMatchingOutput(outputBuf, job, {
+          requireIdentity: true,
+        });
         if (matched) {
           await this.finalizeDispatchedJob(job.id, { source: "reconcile" });
           continue;
         }
 
-        const hostThreadDb = this.deps.db.threadDbPath(p.owner, p.repo, p.issueNumber);
-        await this.salvageSpriteSessionBeforeRestore(
+        await this.recoverDispatchedJob({
+          job,
+          p,
           sprite,
-          hostThreadDb,
-          p.repoFullName,
-          p.issueNumber,
-        );
-        await this.revokeTrackedTokens(job.id);
-
-        const logTail = await this.readRunnerLogTail(sprite);
-        if (job.attempt >= this.deps.db.maxAttempts) {
-          await this.failDispatchedJobWithComment(
-            job,
-            p,
-            `Remote Sprite session exited without output${logTail ? `: ${logTail}` : ""}`,
-          );
-        } else {
-          this.deps.db.markJobInterrupted(job.id);
-        }
-        this.logEvent("dispatched_job_reconciled", {
-          jobId: job.id,
-          deliveryId: p.deliveryId,
-          repo: p.repoFullName,
           reason: "session_exited_without_output",
-          ...(logTail ? { runnerLogTail: logTail } : {}),
+          failurePrefix: "Remote Sprite session exited without output",
         });
-        this.kick();
       }
     } finally {
       this.reconciling = false;

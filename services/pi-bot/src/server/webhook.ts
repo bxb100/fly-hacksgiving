@@ -4,9 +4,9 @@ import {
   MAGPIE_CONFIG_PATH,
   type MagpieRepoConfig,
   parseMagpieYaml,
-} from "../shared/magpie-config.js";
+} from "./magpie-config.js";
 import { parseGithubPermissionsMap } from "../shared/protocol.js";
-import { extractMentionPrompt, isAuthorizedAuthor } from "../shared/triggers.js";
+import { extractMentionPrompt, isAuthorizedAuthor } from "./triggers.js";
 import type { ControlDb, MentionJobPayload } from "./db.js";
 import {
   classifyMessageSlowPath,

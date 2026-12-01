@@ -4,7 +4,7 @@ import {
   DEFAULT_ASSOCIATIONS,
   extractMentionPrompt,
   isAuthorizedAuthor,
-} from "../src/shared/triggers.js";
+} from "../src/server/triggers.js";
 
 describe("extractMentionPrompt", () => {
   it("extracts prompt following the default /pi trigger", () => {

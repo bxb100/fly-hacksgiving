@@ -1,9 +1,8 @@
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
-export type MagpieApiKind =
-  | "anthropic-messages"
-  | "openai-completions"
-  | "openai-responses";
+import type { MagpieApiKind, ResolvedGatewayConfig } from "../shared/protocol.js";
+
+export type { MagpieApiKind, ResolvedGatewayConfig };
 
 export type InFlightMode = "rerun" | "steer";
 
@@ -61,17 +60,6 @@ export interface MagpieRepoConfig {
   readonly decision?: MagpieDecisionSection;
   readonly reply?: MagpieReplySection;
   readonly sync: MagpieSyncSection;
-}
-
-/** Resolved Magpie Gateway endpoint and model metadata for a run. */
-export interface ResolvedGatewayConfig {
-  readonly providerId: string;
-  readonly modelId: string;
-  readonly api: MagpieApiKind;
-  readonly baseUrl: string;
-  readonly contextWindow: number;
-  readonly maxTokens: number;
-  readonly reasoning: boolean;
 }
 
 export const DEFAULT_SYNC_INTERVAL_MINUTES = 3;

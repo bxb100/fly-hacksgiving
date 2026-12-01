@@ -1,0 +1,528 @@
+import { generateKeyPairSync } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { describe, expect, it } from "vitest";
+
+import { ControlDb } from "../src/server/db.js";
+import { MAGPIE_CONFIG_PATH } from "../src/server/magpie-config.js";
+import { JobOrchestrator } from "../src/server/orchestrator.js";
+import type { SpriteBackend, SpriteExecOptions, SpriteExecOutput } from "../src/server/sprites.js";
+import { createWebhookServer, waitForPendingTriage } from "../src/server/webhook.js";
+import type { RunnerTaskResult } from "../src/shared/protocol.js";
+import {
+  AsyncFakeSprite,
+  FakeGitHubAppClient,
+  FakeSprite,
+  makeEnv,
+  postSignedWebhook,
+} from "./helpers/orchestrator-harness.js";
+
+describe("JobOrchestrator routing, debounce, and in-flight steering", () => {
+  it("applies programmatic policy, repo allow_users, System One slow-path triage, and 2.5s debounce merge", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-triage-orch-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const env = makeEnv(tmpDir, runnerPath, pem);
+
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    github.fileContents.set(
+      `main:${MAGPIE_CONFIG_PATH}`,
+      [
+        "model: claude-sonnet-4-6",
+        "allow_users:",
+        "  - 55501",
+        "decision:",
+        "  enabled: true",
+        "  model: jev/system-one",
+        "reply:",
+        "  debounce_ms: 120",
+      ].join("\n"),
+    );
+
+    const sprite = new FakeSprite("pi-acme-app-triage");
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites: { ensureSprite: async () => ({ sprite, created: false }) },
+      fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      toolkitInstaller: async () => {},
+      log: () => {},
+    });
+
+    const triageCalls: string[] = [];
+    const triageStates: Array<Record<string, unknown>> = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const reqBody = JSON.parse(String(init?.body)) as {
+        state: Record<string, unknown> & { message_body: string };
+      };
+      triageStates.push(reqBody.state);
+      const text = reqBody.state.message_body;
+      triageCalls.push(text);
+      const choice = text.includes("thanks")
+        ? "ignore"
+        : text.includes("stacktrace")
+          ? "candidate"
+          : "explicit_request";
+      return new Response(
+        JSON.stringify({
+          model: "jev/system-one",
+          answers: {
+            is_bot_relevant: {
+              type: "noul",
+              noul: choice === "ignore" ? 0.05 : 0.95,
+            },
+            message_level: {
+              type: "choice",
+              choice,
+              probabilities: {
+                ignore: choice === "ignore" ? 0.95 : 0.02,
+                candidate: choice === "candidate" ? 0.95 : 0.03,
+                explicit_request: choice === "explicit_request" ? 0.95 : 0.03,
+              },
+              confidence: 0.95,
+            },
+          },
+          usage: { input_tokens: 80, output_tokens: 12 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const server = createWebhookServer({
+      env,
+      db,
+      github,
+      orchestrator,
+      fetchImpl: mockFetch,
+      log: () => {},
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Failed to bind server");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const repoObj = {
+      name: "app",
+      full_name: "acme/app",
+      default_branch: "main",
+      owner: { login: "acme" },
+    };
+
+    const postComment = (deliveryId: string, body: unknown) =>
+      postSignedWebhook({
+        baseUrl,
+        secret: env.githubWebhookSecret,
+        event: "issue_comment",
+        deliveryId,
+        body,
+      });
+
+    // 1. Untriggered issue + no /pi -> ignored immediately without calling slow path
+    const rUntriggered = await postComment("d-1", {
+      action: "created",
+      installation: { id: 1 },
+      repository: repoObj,
+      issue: { number: 20, title: "Bug", body: "", user: { login: "alice", type: "User" } },
+      comment: {
+        id: 1,
+        body: "Please look at this",
+        user: { id: 55501, login: "ext", type: "User" },
+        author_association: "NONE",
+      },
+    });
+    expect(rUntriggered.status).toBe(200);
+    expect(triageCalls).toHaveLength(0);
+
+    // 2. Allowlisted numeric user ID + /pi triggers fast path and two rapid messages debounce-merge into 1 turn
+    const rFast1 = await postComment("d-2", {
+      action: "created",
+      installation: { id: 1 },
+      repository: repoObj,
+      issue: { number: 20, title: "Bug", body: "", user: { login: "alice", type: "User" } },
+      comment: {
+        id: 2,
+        body: "/pi check part 1",
+        user: { id: 55501, login: "ext", type: "User" },
+        author_association: "NONE",
+      },
+    });
+    expect(rFast1.status).toBe(202);
+
+    const rFast2 = await postComment("d-3", {
+      action: "created",
+      installation: { id: 1 },
+      repository: repoObj,
+      issue: { number: 20, title: "Bug", body: "", user: { login: "alice", type: "User" } },
+      comment: {
+        id: 3,
+        body: "/pi check part 2",
+        user: { id: 55501, login: "ext", type: "User" },
+        author_association: "NONE",
+      },
+    });
+    expect(rFast2.status).toBe(202);
+    expect((await rFast2.json()).merged).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 350));
+    expect(sprite.seenPayloads).toHaveLength(1);
+    expect(sprite.seenPayloads[0]!.prompt).toContain("Requests (Merged Turn)");
+    expect(sprite.seenPayloads[0]!.prompt).toContain("check part 1");
+    expect(sprite.seenPayloads[0]!.prompt).toContain("check part 2");
+    expect(github.reactions.filter((r) => r.reaction === "rocket")).toHaveLength(2);
+
+    // 3. Now thread #20 is /pi-handled: slow path classifies ignore, candidate, then explicit_request
+    const rIgnore = await postComment("d-4", {
+      action: "created",
+      installation: { id: 1 },
+      repository: repoObj,
+      issue: {
+        number: 20,
+        title: "Bug",
+        body: "Original issue description",
+        user: { login: "alice", type: "User" },
+      },
+      comment: {
+        id: 4,
+        body: "thanks!",
+        user: { login: "acme", type: "User" },
+        author_association: "NONE",
+      },
+    });
+    expect(rIgnore.status).toBe(202);
+    await waitForPendingTriage(server);
+    expect(sprite.seenPayloads).toHaveLength(1);
+    expect(triageStates[0]?.issue_body).toBe("Original issue description");
+    expect(triageStates[0]?.recent_thread_comments).toHaveLength(1);
+
+    const rCandidate = await postComment("d-5", {
+      action: "created",
+      installation: { id: 1 },
+      repository: repoObj,
+      issue: { number: 20, title: "Bug", body: "", user: { login: "alice", type: "User" } },
+      comment: {
+        id: 5,
+        body: "Here is the stacktrace: TypeError at line 9",
+        user: { login: "acme", type: "User" },
+        author_association: "NONE",
+      },
+    });
+    expect(rCandidate.status).toBe(202);
+    await waitForPendingTriage(server);
+    expect(db.listThreadMessages("acme/app", 20, ["buffered"])).toHaveLength(1);
+    expect(sprite.seenPayloads).toHaveLength(1);
+
+    const rExplicit = await postComment("d-6", {
+      action: "created",
+      installation: { id: 1 },
+      repository: repoObj,
+      issue: { number: 20, title: "Bug", body: "", user: { login: "alice", type: "User" } },
+      comment: {
+        id: 6,
+        body: "Can you fix the TypeError now?",
+        user: { login: "acme", type: "User" },
+        author_association: "NONE",
+      },
+    });
+    expect(rExplicit.status).toBe(202);
+    await waitForPendingTriage(server);
+
+    await new Promise((r) => setTimeout(r, 350));
+    expect(sprite.seenPayloads).toHaveLength(2);
+    expect(sprite.seenPayloads[1]!.prompt).toContain(
+      "Buffered Thread Context (Candidate Messages)",
+    );
+    expect(sprite.seenPayloads[1]!.prompt).toContain("stacktrace: TypeError at line 9");
+    expect(sprite.seenPayloads[1]!.prompt).toContain("Can you fix the TypeError now?");
+    expect(triageCalls).toHaveLength(3);
+
+    await orchestrator.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("supports in-flight rerun mode and in-flight steer mode with fallback rerun", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-inflight-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const env = makeEnv(tmpDir, runnerPath, pem);
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+
+    let releaseTurn: (() => void) | undefined;
+    let nextSteeredIds: string[] = [];
+    let activeRunSignal: Promise<void> | undefined;
+    let notifyRunStarted: (() => void) | undefined;
+
+    class SlowRunSprite extends FakeSprite {
+      override async execFile(
+        file: string,
+        args: readonly string[],
+        options?: SpriteExecOptions,
+      ): Promise<SpriteExecOutput> {
+        if (args.includes("run-task")) {
+          notifyRunStarted?.();
+          if (activeRunSignal) {
+            await activeRunSignal;
+          }
+        }
+        const res = await super.execFile(file, args, options);
+        if (args.includes("run-task") && nextSteeredIds.length > 0) {
+          const outBuf = this.files.get("/var/lib/pi-bot/output.json");
+          if (outBuf) {
+            const parsed = JSON.parse(outBuf.toString("utf8")) as RunnerTaskResult;
+            this.files.set(
+              "/var/lib/pi-bot/output.json",
+              Buffer.from(
+                JSON.stringify({ ...parsed, steeredDeliveryIds: nextSteeredIds }),
+                "utf8",
+              ),
+            );
+          }
+          nextSteeredIds = [];
+        }
+        return res;
+      }
+    }
+
+    const sprite = new SlowRunSprite("pi-acme-app-inflight");
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites: { ensureSprite: async () => ({ sprite, created: false }) },
+      fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      toolkitInstaller: async () => {},
+      log: () => {},
+    });
+
+    const baseMsg = (deliveryId: string, userPrompt: string, actor = "alice") => ({
+      kind: "mention" as const,
+      deliveryId,
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 30,
+      isPullRequest: false,
+      title: "Inflight test",
+      issueBody: "Body",
+      actor,
+      userPrompt,
+      viaTrigger: true,
+      triggerItemType: "issue_comment" as const,
+      triggerCommentId: 100,
+    });
+
+    // 1. Default in_flight_mode=rerun: messages arriving while running merge into a follow-up rerun
+    github.fileContents.set(
+      `main:${MAGPIE_CONFIG_PATH}`,
+      "model: claude-sonnet-4-6\nreply:\n  debounce_ms: 0\n  in_flight_mode: rerun\n",
+    );
+    const run1Started = new Promise<void>((r) => {
+      notifyRunStarted = r;
+    });
+    activeRunSignal = new Promise<void>((r) => {
+      releaseTurn = r;
+    });
+
+    const d1 = await orchestrator.handleExplicitRequest(baseMsg("rerun-1", "first task"));
+    expect(d1.steered).toBe(false);
+    await run1Started;
+
+    const d2 = await orchestrator.handleExplicitRequest(baseMsg("rerun-2", "during run A"));
+    const d3 = await orchestrator.handleExplicitRequest(baseMsg("rerun-3", "during run B"));
+    expect(d2.steered).toBe(false);
+    expect(d3.merged).toBe(true);
+
+    activeRunSignal = undefined;
+    releaseTurn?.();
+    await new Promise((r) => setTimeout(r, 150));
+
+    expect(sprite.seenPayloads).toHaveLength(2);
+    expect(sprite.seenPayloads[1]!.prompt).toContain("during run A");
+    expect(sprite.seenPayloads[1]!.prompt).toContain("during run B");
+
+    // 2. in_flight_mode=steer with max_steers_per_turn=1
+    github.fileContents.set(
+      `main:${MAGPIE_CONFIG_PATH}`,
+      [
+        "model: claude-sonnet-4-6",
+        "reply:",
+        "  debounce_ms: 0",
+        "  in_flight_mode: steer",
+        "  steer_rules:",
+        "    max_steers_per_turn: 1",
+      ].join("\n"),
+    );
+
+    const run3Started = new Promise<void>((r) => {
+      notifyRunStarted = r;
+    });
+    activeRunSignal = new Promise<void>((r) => {
+      releaseTurn = r;
+    });
+
+    await orchestrator.handleExplicitRequest(baseMsg("steer-base", "base steer turn"));
+    await run3Started;
+
+    const steerHit = await orchestrator.handleExplicitRequest(
+      baseMsg("steer-hit", "steer this into active turn"),
+    );
+    expect(steerHit.steered).toBe(true);
+
+    const steerOverflow = await orchestrator.handleExplicitRequest(
+      baseMsg("steer-overflow", "exceeds max steers so rerun"),
+    );
+    expect(steerOverflow.steered).toBe(false);
+
+    const steerFiles = [...sprite.files.keys()].filter((k) =>
+      k.startsWith("/var/lib/pi-bot/steer/"),
+    );
+    expect(steerFiles).toHaveLength(1);
+    expect(sprite.files.get(steerFiles[0]!)!.toString("utf8")).toContain(
+      "steer this into active turn",
+    );
+
+    nextSteeredIds = ["steer-hit"];
+    activeRunSignal = undefined;
+    releaseTurn?.();
+    await new Promise((r) => setTimeout(r, 180));
+
+    expect(sprite.seenPayloads).toHaveLength(4);
+    expect(sprite.seenPayloads[3]!.prompt).toContain("exceeds max steers so rerun");
+    expect(sprite.seenPayloads[3]!.prompt).not.toContain("steer this into active turn");
+    expect(db.listThreadMessages("acme/app", 30, ["steered"]).map((m) => m.deliveryId)).toEqual([
+      "steer-hit",
+    ]);
+
+    await orchestrator.stop();
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("prefers defaultBranch reply policy over stale non-fork PR branch magpie.yaml while preserving PR model", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-orch-default-reply-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('stub runner');\n", "utf8");
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+
+    const sprite = new AsyncFakeSprite("pi-acme-app", {
+      initialIsActive: true,
+      killZeroAlwaysOk: true,
+    });
+    const sprites: SpriteBackend = {
+      async ensureSprite() {
+        return { sprite, created: false };
+      },
+    };
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    github.prMetadata = {
+      number: 13,
+      title: "Feature PR",
+      body: "Work on PR",
+      baseRef: "main",
+      baseSha: "base-sha-1",
+      headRef: "pi-bot/issue-12",
+      headSha: "head-sha-13",
+      isFork: false,
+    };
+    github.fileContents.set(
+      `main:${MAGPIE_CONFIG_PATH}`,
+      [
+        "model: main-model",
+        "reply:",
+        "  debounce_ms: 0",
+        "  in_flight_mode: steer",
+        "  steer_rules:",
+        "    explicit_trigger_only: false",
+        "    max_steers_per_turn: 3",
+      ].join("\n"),
+    );
+    github.fileContents.set(
+      `pi-bot/issue-12:${MAGPIE_CONFIG_PATH}`,
+      ["model: custom-pr-model", "reply:", "  in_flight_mode: rerun"].join("\n"),
+    );
+
+    const env = makeEnv(tmpDir, runnerPath, pem, {
+      execMode: "async",
+      callbackBaseUrl: "http://127.0.0.1:8080",
+      inFlightMode: "rerun",
+    });
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites,
+      fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      toolkitInstaller: async () => {},
+      log: () => {},
+    });
+
+    const first = await orchestrator.handleExplicitRequest({
+      kind: "mention",
+      deliveryId: "pr-reply-del-1",
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 13,
+      isPullRequest: true,
+      title: "Feature PR",
+      issueBody: "Work on PR",
+      actor: "alice",
+      userPrompt: "Start stage 1",
+      viaTrigger: true,
+      triggerItemType: "issue_comment",
+      triggerCommentId: 700,
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(sprite.seenPayloads).toHaveLength(1);
+    expect(sprite.seenPayloads[0]?.gateway.modelId).toBe("custom-pr-model");
+    expect(sprite.seenPayloads[0]?.steerInboxDir).toBe("/var/lib/pi-bot/steer");
+    expect(db.getJob(first.jobId!)?.dispatchMeta?.inFlightMode).toBe("steer");
+
+    const followup = await orchestrator.handleExplicitRequest({
+      kind: "mention",
+      deliveryId: "pr-reply-del-2",
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 13,
+      isPullRequest: true,
+      title: "Feature PR",
+      issueBody: "Work on PR",
+      actor: "alice",
+      userPrompt: "Follow up without /pi",
+      viaTrigger: false,
+      triggerItemType: "issue_comment",
+      triggerCommentId: 701,
+    });
+
+    expect(followup).toEqual({
+      enqueued: true,
+      merged: false,
+      steered: true,
+      jobId: first.jobId,
+    });
+
+    await orchestrator.stop();
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+});

@@ -7,8 +7,8 @@ import {
   resolveGatewayConfig,
   resolveGatewayToken,
   serializeMagpieYaml,
-} from "../shared/magpie-config.js";
-import { isAuthorizedAuthor } from "../shared/triggers.js";
+} from "./magpie-config.js";
+import { isAuthorizedAuthor } from "./triggers.js";
 import type { ControlDb, RepoOnboardingRecord } from "./db.js";
 import type { BotEnv } from "./env.js";
 import type { GitHubAppClient } from "./github-app.js";

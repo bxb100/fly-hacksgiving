@@ -1,13 +1,22 @@
-import type { ResolvedGatewayConfig } from "./magpie-config.js";
+export type MagpieApiKind =
+  | "anthropic-messages"
+  | "openai-completions"
+  | "openai-responses";
+
+/** Resolved Magpie Gateway endpoint and model metadata for a run. */
+export interface ResolvedGatewayConfig {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly api: MagpieApiKind;
+  readonly baseUrl: string;
+  readonly contextWindow: number;
+  readonly maxTokens: number;
+  readonly reasoning: boolean;
+}
 
 export type AutoPublishMode = "pr" | "branch" | "none";
 
 export type GitHubPermissionLevel = "read" | "write";
-
-const PERMISSION_LEVEL_RANK: Readonly<Record<GitHubPermissionLevel, number>> = {
-  read: 1,
-  write: 2,
-};
 
 const VALID_GITHUB_PERMISSION_KEY_RE = /^[a-z][a-z0-9_]*$/;
 
@@ -37,39 +46,6 @@ export function parseGithubPermissionsMap(
     normalized[key] = rawVal;
   }
   return normalized;
-}
-
-/**
- * Return `true` when every requested scope is already granted at the same or higher level.
- */
-export function permissionsAlreadySatisfied(
-  current: Readonly<Record<string, GitHubPermissionLevel>>,
-  requested: Readonly<Record<string, GitHubPermissionLevel>>,
-): boolean {
-  for (const [scope, level] of Object.entries(requested)) {
-    const currentLevel = current[scope];
-    if (!currentLevel || PERMISSION_LEVEL_RANK[currentLevel] < PERMISSION_LEVEL_RANK[level]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/**
- * Merge newly granted permissions into the active task permissions without ever downgrading.
- */
-export function mergeGithubPermissions(
-  current: Readonly<Record<string, GitHubPermissionLevel>>,
-  requested: Readonly<Record<string, GitHubPermissionLevel>>,
-): Record<string, GitHubPermissionLevel> {
-  const merged: Record<string, GitHubPermissionLevel> = { ...current };
-  for (const [scope, level] of Object.entries(requested)) {
-    const existing = merged[scope];
-    if (!existing || PERMISSION_LEVEL_RANK[existing] < PERMISSION_LEVEL_RANK[level]) {
-      merged[scope] = level;
-    }
-  }
-  return merged;
 }
 
 export interface GitIdentity {

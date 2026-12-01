@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 
 import { fetchWithRetry } from "./http.js";
-import { normalizeGatewayRootUrl } from "./magpie-config.js";
+
+function normalizeRootUrl(rawUrl: string): string {
+  const stripped = rawUrl.trim().replace(/\/+$/, "");
+  return stripped.endsWith("/v1") ? stripped.slice(0, -3) : stripped;
+}
 
 export interface MagpieSkillBundle {
   readonly name: string;
@@ -68,7 +72,7 @@ export class MagpieRemoteClient {
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: MagpieRemoteClientOptions) {
-    this.rootUrl = normalizeGatewayRootUrl(options.gatewayUrl);
+    this.rootUrl = normalizeRootUrl(options.gatewayUrl);
     this.token = options.token;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
   }
@@ -80,36 +84,10 @@ export class MagpieRemoteClient {
     };
   }
 
-  async fetchLibrary(ifNoneMatch?: string): Promise<FetchLibraryResult> {
-    const headers: Record<string, string> = this.authHeaders({
-      Accept: "application/json",
-    });
-    if (ifNoneMatch) {
-      headers["If-None-Match"] = ifNoneMatch;
-    }
-
-    const resp = await fetchWithRetry(
-      `${this.rootUrl}/v1/magpie/library`,
-      { method: "GET", headers },
-      { fetchImpl: this.fetchImpl, timeoutMs: 30_000 },
-    );
-
-    if (resp.status === 304) {
-      return {
-        notModified: true,
-        etag: resp.headers.get("etag") ?? ifNoneMatch ?? "",
-      };
-    }
-
-    if (!resp.ok) {
-      const body = await resp.text().catch(() => "");
-      throw new Error(`GET /v1/magpie/library failed (${resp.status}): ${body}`);
-    }
-
-    const rawText = await resp.text();
-    const headerEtag = resp.headers.get("etag")?.trim();
+  private parseLibraryBundle(rawText: string, headerEtag: string | null): MagpieLibrarySnapshot {
+    const trimmedEtag = headerEtag?.trim();
     const computedEtag = `"${createHash("sha256").update(rawText).digest("hex").slice(0, 32)}"`;
-    const etag = headerEtag && headerEtag.length > 0 ? headerEtag : computedEtag;
+    const etag = trimmedEtag && trimmedEtag.length > 0 ? trimmedEtag : computedEtag;
 
     const bundle = JSON.parse(rawText) as RawBundleJson;
     const activeId = bundle.instructions?.active?.trim() ?? "";
@@ -148,13 +126,81 @@ export class MagpieRemoteClient {
     skills.sort((a, b) => a.name.localeCompare(b.name));
 
     return {
-      notModified: false,
-      snapshot: {
-        etag,
-        instructionsActive: activeId,
-        instructionsText,
-        skills,
+      etag,
+      instructionsActive: activeId,
+      instructionsText,
+      skills,
+    };
+  }
+
+  private async postMcpJsonRpc<T>(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    retryUnsafe: boolean,
+  ): Promise<
+    { readonly ok: true; readonly payload: T } | { readonly ok: false; readonly status: number; readonly body: string }
+  > {
+    const resp = await fetchWithRetry(
+      `${this.rootUrl}/mcp/magpie/hub`,
+      {
+        method: "POST",
+        headers: this.authHeaders({
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        }),
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: method === "tools/list" ? 1 : Date.now(),
+          method,
+          params,
+        }),
       },
+      {
+        fetchImpl: this.fetchImpl,
+        timeoutMs,
+        maxAttempts: 2,
+        ...(retryUnsafe ? { retryUnsafe: true } : {}),
+      },
+    );
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => "");
+      return { ok: false, status: resp.status, body };
+    }
+    const payload = (await resp.json()) as T;
+    return { ok: true, payload };
+  }
+
+  async fetchLibrary(ifNoneMatch?: string): Promise<FetchLibraryResult> {
+    const headers: Record<string, string> = this.authHeaders({
+      Accept: "application/json",
+    });
+    if (ifNoneMatch) {
+      headers["If-None-Match"] = ifNoneMatch;
+    }
+
+    const resp = await fetchWithRetry(
+      `${this.rootUrl}/v1/magpie/library`,
+      { method: "GET", headers },
+      { fetchImpl: this.fetchImpl, timeoutMs: 30_000 },
+    );
+
+    if (resp.status === 304) {
+      return {
+        notModified: true,
+        etag: resp.headers.get("etag") ?? ifNoneMatch ?? "",
+      };
+    }
+
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => "");
+      throw new Error(`GET /v1/magpie/library failed (${resp.status}): ${body}`);
+    }
+
+    const rawText = await resp.text();
+    return {
+      notModified: false,
+      snapshot: this.parseLibraryBundle(rawText, resp.headers.get("etag")),
     };
   }
 
@@ -213,32 +259,15 @@ export class MagpieRemoteClient {
 
   async listMcpHubTools(): Promise<MagpieMcpListResult> {
     try {
-      const resp = await fetchWithRetry(
-        `${this.rootUrl}/mcp/magpie/hub`,
-        {
-          method: "POST",
-          headers: this.authHeaders({
-            "Content-Type": "application/json",
-            Accept: "application/json",
-          }),
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "tools/list",
-            params: {},
-          }),
-        },
-        { fetchImpl: this.fetchImpl, timeoutMs: 10_000, maxAttempts: 2, retryUnsafe: true },
-      );
-
-      if (!resp.ok) {
+      const res = await this.postMcpJsonRpc<{
+        result?: { tools?: MagpieMcpTool[] };
+        error?: unknown;
+      }>("tools/list", {}, 10_000, true);
+      if (!res.ok) {
         return { tools: [], hash: "" };
       }
 
-      const payload = (await resp.json()) as {
-        result?: { tools?: MagpieMcpTool[] };
-        error?: unknown;
-      };
+      const payload = res.payload;
       if (payload.error || !Array.isArray(payload.result?.tools)) {
         return { tools: [], hash: "" };
       }
@@ -261,43 +290,22 @@ export class MagpieRemoteClient {
     name: string,
     args: Record<string, unknown>,
   ): Promise<{ isError: boolean; content: Array<{ type: "text"; text: string }> }> {
-    const resp = await fetchWithRetry(
-      `${this.rootUrl}/mcp/magpie/hub`,
-      {
-        method: "POST",
-        headers: this.authHeaders({
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        }),
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: Date.now(),
-          method: "tools/call",
-          params: {
-            name,
-            arguments: args,
-          },
-        }),
-      },
-      { fetchImpl: this.fetchImpl, timeoutMs: 60_000, maxAttempts: 2 },
-    );
-
-    if (!resp.ok) {
-      const text = await resp.text().catch(() => "");
-      return {
-        isError: true,
-        content: [{ type: "text", text: `MCP Hub call failed (${resp.status}): ${text}` }],
-      };
-    }
-
-    const payload = (await resp.json()) as {
+    const res = await this.postMcpJsonRpc<{
       result?: {
         isError?: boolean;
         content?: Array<{ type?: string; text?: string }>;
       };
       error?: { message?: string };
-    };
+    }>("tools/call", { name, arguments: args }, 60_000, false);
 
+    if (!res.ok) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `MCP Hub call failed (${res.status}): ${res.body}` }],
+      };
+    }
+
+    const payload = res.payload;
     if (payload.error) {
       return {
         isError: true,

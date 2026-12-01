@@ -7,7 +7,7 @@ import {
   normalizeGatewayRootUrl,
   resolveGatewayToken,
   type DecisionApiKind,
-} from "../shared/magpie-config.js";
+} from "./magpie-config.js";
 import type { GitHubPermissionLevel } from "../shared/protocol.js";
 import type { BotEnv } from "./env.js";
 

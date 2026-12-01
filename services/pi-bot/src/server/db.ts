@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import type { InFlightMode, MagpieSteerRules } from "../shared/magpie-config.js";
+import type { InFlightMode, MagpieSteerRules } from "./magpie-config.js";
 import type { GitHubPermissionLevel } from "../shared/protocol.js";
 
 export interface RepoSpriteRecord {

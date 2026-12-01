@@ -17,7 +17,7 @@ import {
   RECHECK_MARKER,
 } from "../src/server/magpie-sync.js";
 import type { JobOrchestrator } from "../src/server/orchestrator.js";
-import { MAGPIE_CONFIG_PATH, parseMagpieYaml } from "../src/shared/magpie-config.js";
+import { MAGPIE_CONFIG_PATH, parseMagpieYaml } from "../src/server/magpie-config.js";
 
 class MockGitHubForSync extends GitHubAppClient {
   readonly files = new Map<string, string>();
