@@ -105,6 +105,7 @@ Create a GitHub App with:
     - `Contents`: Read & write (control plane opens Onboarding and Magpie Sync PRs for `.github/magpie.yaml`, and mints short-lived single-repo tokens for Sprite git `clone`/`fetch`/`pull`/`push`)
     - `Issues`: Read & write (comments & reactions)
     - `Pull requests`: Read & write (Onboarding/Sync PRs, diff context, comments & reactions)
+    - `Workflows`: Read & write (CI workflow updates, e.g. actions version bumps; GitHub rejects any push touching `.github/workflows/*` without it)
     - `Metadata`: Read-only
 - **Subscribe to events**:
     - `Issue comment` (created + edited for recheck checkbox)
