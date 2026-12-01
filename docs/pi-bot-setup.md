@@ -152,6 +152,8 @@ Create a GitHub App with:
 - `MAGPIE_POLICY_MODE` (default `legacy`): `legacy` keeps PR-gated `.github/magpie.yaml`; `centralized` resolves enrollment, model, and skill allowlists from the control-plane database and ignores repository `gateway`, `token`, and `model` values.
 - `MAGPIE_DEFAULT_SKILLS`: default skill allowlist for centralized mode. Unset or `*` allows every library skill; a comma-separated list is an explicit allowlist enforced before files reach a Sprite.
 - `MAGPIE_AGENT_ID` (default `pi`): agent ID queried from `/v1/magpie/agent-models`.
+- `MAGPIE_BUNDLE_FALLBACK` (default `last-known-good`): what a task does when the library cannot be fetched or validated. `last-known-good` reuses the active bundle when it was built under the same policy fingerprint, otherwise the task runs without central instructions/skills (`magpie_bundle_degraded`). `fail` aborts the task with `bundle_unavailable`.
+- `MAGPIE_BUNDLE_MAX_BYTES` / `MAGPIE_BUNDLE_MAX_FILES` / `MAGPIE_BUNDLE_MAX_FILE_BYTES` (defaults `16777216` / `512` / `1048576`): validation budgets applied before any library content is written into a Sprite.
 - `BOT_ONBOARDING_INCLUDE_TOKEN` (default `true`): include `gateway.token` in generated Onboarding PR `.github/magpie.yaml`.
 - `PI_BOT_SYNC_TICK_SECONDS` (default `30`): scheduler tick interval for scanning due repositories.
 - `PI_BOT_CONCURRENCY` (default `2`): concurrent repository workers (jobs within the same repository remain strictly serialized).
@@ -200,6 +202,25 @@ npm run policy -- set acme/app --disable --actor alice
 ```
 
 `--skills "*"` allows every library skill and `--skills none` denies all of them. Every write requires `--actor` (or `PI_BOT_POLICY_ACTOR`) and is appended to `magpie_policy_audit`.
+
+### Runtime Magpie Bundle (Phase 2)
+
+The control plane, not the Sprite, fetches the library (`GET /v1/magpie/library` with the bot's gateway credential) and writes an immutable, content-addressed bundle into the Sprite:
+
+```
+/opt/pi-bot/magpie/
+  current.json                     # pointer: digest, bundleDir, etag, policy fingerprint
+  bundles/<16-hex-digest>/
+    manifest.json                  # digest, sizes, sha256 per file, policy stamp
+    AGENTS.md                      # active instruction set (optional)
+    skills/<name>/...              # validated skill files (0755 only for manifest `exec`)
+```
+
+- Every task refreshes the bundle at start: a `304 Not Modified` for the recorded ETag reuses the active bundle, identical content reuses it without any write, and a change materializes `bundles/<new-digest>` then renames `current.json` into place (one atomic switch, no rebuild of the base checkpoint).
+- Bundles are validated before writing: absolute/traversal paths, duplicate paths, unsafe skill names, and size/file-count budgets are rejected, and a malformed revision never replaces the active bundle.
+- A stale bundle is only reused when `manifest.policy.fingerprint` matches the current policy, so tightening an allowlist or disabling a repository is never bypassed by cached content.
+- `SKILL.md` is not inlined into the prompt. The runner exposes skill metadata only and loads bodies on demand through the `magpie_skill` tool (16 KiB cap, sha256-verified against the manifest).
+- The last 3 bundles are retained; older ones are pruned after the pointer switch.
 
 ## 6. OpenTofu Provisioning & Deployment
 

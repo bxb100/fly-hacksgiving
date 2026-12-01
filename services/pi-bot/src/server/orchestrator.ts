@@ -43,7 +43,6 @@ import {
 } from "./db.js";
 import type { BotEnv } from "./env.js";
 import {
-  applySkillAllowlist,
   MagpiePolicyError,
   resolveMagpiePolicy,
   toGatewayRepoConfig,
@@ -56,6 +55,11 @@ import {
   type GitHubReactionTarget,
   reactionTargetOf,
 } from "./github-app.js";
+import {
+  ensureMagpieBundle,
+  type MagpieBundleLimits,
+  type MagpieBundleState,
+} from "./magpie-bundle.js";
 import {
   FLY6PN_SETUP_VERSION,
   installSpriteToolkit,
@@ -114,6 +118,9 @@ function formatBotComment(result: RunnerTaskResult, deliveryId: string): string 
   }
   return lines.join("\n");
 }
+
+/** Sprite directory holding the active Magpie bundle (`bundles/<digest>/` + `current.json`). */
+const MAGPIE_SPRITE_DIR = "/opt/pi-bot/magpie";
 
 async function writeFileAtomic(targetPath: string, data: Buffer): Promise<void> {
   const dir = path.dirname(targetPath);
@@ -811,106 +818,66 @@ export class JobOrchestrator {
     return { gatewayConfig, gatewayToken };
   }
 
-  private async syncMagpieLibraryToSprite(
+  private magpieBundleLimits(): MagpieBundleLimits {
+    return {
+      maxBytes: this.deps.env.magpieBundleMaxBytes,
+      maxFiles: this.deps.env.magpieBundleMaxFiles,
+      maxFileBytes: this.deps.env.magpieBundleMaxFileBytes,
+    };
+  }
+
+  /**
+   * Materialize (or reuse) the Magpie bundle inside the Sprite from the control plane.
+   *
+   * The bundle is fetched with the bot's gateway credential — never from inside the Sprite — then
+   * validated and written as an immutable `bundles/<digest>` directory. `current.json` is switched
+   * atomically, and a stale bundle is only reused when it was built under the same policy
+   * fingerprint.
+   */
+  private async ensureSpriteMagpieBundle(
     sprite: SpriteInstance,
     gatewayUrl: string,
     gatewayToken: string | undefined,
     policy: EffectiveMagpiePolicy,
-  ): Promise<string> {
-    const magpieRoot = "/opt/pi-bot/magpie";
-    await sprite.exec(`rm -rf ${magpieRoot} && mkdir -p ${magpieRoot}/skills`).catch(() => undefined);
-    await sprite.mkdir(`${magpieRoot}/skills`);
+  ): Promise<MagpieBundleState> {
+    const client = gatewayToken
+      ? new MagpieRemoteClient({
+          gatewayUrl,
+          token: gatewayToken,
+          ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
+        })
+      : undefined;
 
-    const writeManifest = async (fields: Record<string, unknown>): Promise<void> => {
-      await sprite.writeFile(
-        `${magpieRoot}/manifest.json`,
-        JSON.stringify(
-          {
-            ...fields,
-            policy: {
-              mode: policy.mode,
-              version: policy.version,
-              fingerprint: policy.fingerprint,
-              allowedSkills: policy.allowedSkills,
-            },
-          },
-          null,
-          2,
-        ),
-        0o644,
-      );
-    };
-
-    if (!gatewayToken) {
-      await writeManifest({ etag: "", instructionsActive: "", skills: [] });
-      return "";
-    }
-
-    const client = new MagpieRemoteClient({
-      gatewayUrl,
-      token: gatewayToken,
-      ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
+    const state = await ensureMagpieBundle({
+      sprite,
+      magpieDir: MAGPIE_SPRITE_DIR,
+      policy,
+      ...(client ? { client } : {}),
+      fallback: this.deps.env.magpieBundleFallback,
+      limits: this.magpieBundleLimits(),
+      logEvent: (event, fields) => this.logEvent(event, { repo: policy.repoFullName, ...fields }),
     });
 
-    const lib = await client.fetchLibrary().catch(() => null);
-    if (!lib || lib.notModified) {
-      await writeManifest({ etag: "", instructionsActive: "", skills: [] });
-      return "";
-    }
-
-    const snap = lib.snapshot;
-    const selection = applySkillAllowlist(snap, policy.allowedSkills);
-    if (selection.missing.length > 0) {
+    if (state.missingSkills.length > 0) {
       this.logEvent("magpie_skills_unavailable", {
         repo: policy.repoFullName,
         policyVersion: policy.version,
-        missing: selection.missing,
+        missing: state.missingSkills,
       });
     }
     if (
       policy.instructionsActive &&
-      snap.instructionsActive &&
-      policy.instructionsActive !== snap.instructionsActive
+      state.instructionsActive &&
+      policy.instructionsActive !== state.instructionsActive
     ) {
       this.logEvent("magpie_instructions_mismatch", {
         repo: policy.repoFullName,
         policyVersion: policy.version,
         requested: policy.instructionsActive,
-        active: snap.instructionsActive,
+        active: state.instructionsActive,
       });
     }
-
-    if (snap.instructionsText.trim().length > 0) {
-      await sprite.writeFile(`${magpieRoot}/AGENTS.md`, snap.instructionsText, 0o644);
-    }
-
-    const skillMetas: Array<{ name: string; note?: string; path: string }> = [];
-    for (const skill of selection.skills) {
-      const safeName = skill.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const skillDir = `${magpieRoot}/skills/${safeName}`;
-      await sprite.mkdir(skillDir);
-      const execSet = new Set(skill.exec);
-      for (const [relPath, content] of Object.entries(skill.files)) {
-        const cleanRel = path.posix.normalize(relPath).replace(/^\/+/, "");
-        if (!cleanRel || cleanRel === ".." || cleanRel.startsWith("../")) continue;
-        const mode = execSet.has(relPath) ? 0o755 : 0o644;
-        await sprite.writeFile(`${skillDir}/${cleanRel}`, content, mode);
-      }
-      skillMetas.push({
-        name: skill.name,
-        ...(skill.note ? { note: skill.note } : {}),
-        path: skillDir,
-      });
-    }
-
-    await writeManifest({
-      etag: snap.etag,
-      instructionsActive: snap.instructionsActive,
-      skills: skillMetas,
-      missingSkills: selection.missing,
-    });
-
-    return snap.etag;
+    return state;
   }
 
   private async rebuildBaseSnapshot(
@@ -993,20 +960,19 @@ export class JobOrchestrator {
       );
     }
 
-    const magpieEtag = await this.syncMagpieLibraryToSprite(
+    const bundle = await this.ensureSpriteMagpieBundle(
       sprite,
       gatewayUrl,
       gatewayToken,
       policy,
     );
-    const etagShort = magpieEtag.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "none";
     await sprite
       .exec(
         "rm -rf /var/lib/pi-bot/output.json /var/lib/pi-bot/running.json /var/lib/pi-bot/runner.log /var/lib/pi-bot/session.sqlite /var/lib/pi-bot/session.sqlite-wal /var/lib/pi-bot/session.sqlite-shm /var/lib/pi-bot/task.json /var/lib/pi-bot/steer",
       )
       .catch(() => undefined);
     const checkpointId = await sprite.createCheckpoint(
-      `base:${repoFullName}:${matResult.sha.slice(0, 7)}:${etagShort}:p${policy.version}-${policy.fingerprint.slice(0, 6)}`,
+      `base:${repoFullName}:${matResult.sha.slice(0, 7)}:b${bundle.digest}:p${policy.version}-${policy.fingerprint.slice(0, 6)}`,
     );
 
     return this.deps.db.upsertRepoSprite({
@@ -1014,7 +980,7 @@ export class JobOrchestrator {
       spriteName: sprite.name,
       baseCheckpointId: checkpointId,
       repoRev: matResult.sha,
-      magpieLibraryEtag: magpieEtag,
+      magpieLibraryEtag: bundle.etag,
       magpiePolicyHash: policy.fingerprint,
       runnerHash,
       defaultBranch,
@@ -1426,6 +1392,24 @@ export class JobOrchestrator {
         await sprite.restoreCheckpoint(snapshot.baseCheckpointId);
       }
 
+      // Refresh the Magpie bundle at task start so policy and library changes apply without
+      // rebuilding the base checkpoint. The checkpoint only guarantees a bundle exists.
+      const bundle = await this.ensureSpriteMagpieBundle(
+        sprite,
+        gatewayConfig.baseUrl,
+        gatewayToken,
+        policy,
+      );
+      this.logEvent("magpie_bundle_ready", {
+        repo: p.repoFullName,
+        digest: bundle.digest,
+        etag: bundle.etag,
+        source: bundle.source,
+        policyVersion: policy.version,
+        skills: bundle.skills.length,
+        ...(bundle.staleSeconds !== undefined ? { staleSeconds: bundle.staleSeconds } : {}),
+      });
+
       await waitForFly6pnReady(sprite, gatewayConfig.baseUrl, {
         signal: controller.signal,
       });
@@ -1544,7 +1528,8 @@ export class JobOrchestrator {
         maxTurns: this.deps.env.maxTurns,
         autoPublish: this.deps.env.botAutoPublish,
         gateway: gatewayConfig,
-        magpieDir: "/opt/pi-bot/magpie",
+        magpieDir: MAGPIE_SPRITE_DIR,
+        magpieBundleDigest: bundle.digest,
         magpieMcpEnabled: true,
         gitIdentity,
         ...(inFlightMode === "steer" ? { steerInboxDir: steerDir } : {}),

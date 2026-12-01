@@ -87,6 +87,8 @@ export interface RunnerTaskPayload {
   readonly autoPublish: AutoPublishMode;
   readonly gateway: ResolvedGatewayConfig;
   readonly magpieDir?: string;
+  /** Immutable Magpie bundle digest the Sprite must serve for this task. */
+  readonly magpieBundleDigest?: string;
   readonly magpieMcpEnabled?: boolean;
   readonly gitIdentity?: GitIdentity;
   readonly steerInboxDir?: string;

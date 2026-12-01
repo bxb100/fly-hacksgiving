@@ -14,6 +14,10 @@ import {
   parseMagpiePolicyMode,
   type MagpiePolicyMode,
 } from "./magpie-policy.js";
+import {
+  parseMagpieBundleFallback,
+  type MagpieBundleFallback,
+} from "./magpie-bundle.js";
 
 export interface BotEnv {
   readonly port: number;
@@ -32,6 +36,11 @@ export interface BotEnv {
   readonly magpiePolicyMode: MagpiePolicyMode;
   readonly magpieDefaultSkills: readonly string[] | null;
   readonly magpieAgentId: string;
+  /** Behaviour when the Magpie library cannot be fetched or validated at task start. */
+  readonly magpieBundleFallback: MagpieBundleFallback;
+  readonly magpieBundleMaxBytes: number;
+  readonly magpieBundleMaxFiles: number;
+  readonly magpieBundleMaxFileBytes: number;
   readonly onboardingIncludeToken: boolean;
   readonly syncPollTickSeconds: number;
   readonly botTrigger: string;
@@ -203,6 +212,10 @@ export function loadBotEnv(
     magpiePolicyMode: parseMagpiePolicyMode(env.MAGPIE_POLICY_MODE),
     magpieDefaultSkills: parseDefaultSkills(env.MAGPIE_DEFAULT_SKILLS),
     magpieAgentId: env.MAGPIE_AGENT_ID?.trim() || "pi",
+    magpieBundleFallback: parseMagpieBundleFallback(env.MAGPIE_BUNDLE_FALLBACK),
+    magpieBundleMaxBytes: parsePositiveInt(env.MAGPIE_BUNDLE_MAX_BYTES, 16 * 1024 * 1024),
+    magpieBundleMaxFiles: parsePositiveInt(env.MAGPIE_BUNDLE_MAX_FILES, 512),
+    magpieBundleMaxFileBytes: parsePositiveInt(env.MAGPIE_BUNDLE_MAX_FILE_BYTES, 1024 * 1024),
     onboardingIncludeToken: parseBool(env.BOT_ONBOARDING_INCLUDE_TOKEN, true),
     syncPollTickSeconds: parsePositiveInt(env.PI_BOT_SYNC_TICK_SECONDS, 30),
     botTrigger: env.BOT_TRIGGER?.trim() || "/pi",

@@ -94,13 +94,15 @@ async function createOrUpdateSqliteBuf(
 
 class FakeSprite implements SpriteInstance {
   readonly name: string;
-  readonly files = new Map<string, Buffer>();
+  readonly files = new Map<string, { data: Buffer; order: number }>();
   readonly checkpoints: string[] = [];
   readonly restoredCheckpoints: string[] = [];
   readonly seenMaterializePayloads: MaterializePayload[] = [];
   readonly seenPayloads: RunnerTaskPayload[] = [];
   readonly commands: Array<{ kind: "exec" | "execFile"; cmd: string; env?: Record<string, string> }> = [];
   private checkpointCounter = 0;
+
+  writeOrder = 0;
 
   constructor(name: string) {
     this.name = name;
@@ -109,11 +111,58 @@ class FakeSprite implements SpriteInstance {
   async mkdir(): Promise<void> {}
 
   async writeFile(remotePath: string, data: string | Buffer): Promise<void> {
-    this.files.set(remotePath, typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
+    this.writeOrder += 1;
+    this.files.set(remotePath, {
+      data: typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data),
+      order: this.writeOrder,
+    });
   }
 
   async readFile(remotePath: string): Promise<Buffer | null> {
-    return this.files.get(remotePath) ?? null;
+    return this.files.get(remotePath)?.data ?? null;
+  }
+
+  /** Minimal POSIX emulation for the atomic bundle layout (`mv`, `rm`, `ls -1dt`). */
+  private runBundleCommand(command: string): SpriteExecOutput {
+    let stdout = "";
+    for (const rawLine of command.split("\n")) {
+      const line = rawLine.trim();
+      const quoted = line.match(/'([^']+)'/g)?.map((token) => token.slice(1, -1)) ?? [];
+      if (line.startsWith("ls -1dt")) {
+        const dir = (quoted[0] ?? "").replace(/\/+$/, "");
+        const newest = new Map<string, number>();
+        for (const [key, value] of this.files.entries()) {
+          if (!key.startsWith(`${dir}/`)) continue;
+          const child = key.slice(dir.length + 1).split("/")[0];
+          if (!child || child.startsWith(".")) continue;
+          newest.set(child, Math.max(newest.get(child) ?? 0, value.order));
+        }
+        stdout = [...newest.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .map(([child]) => `${dir}/${child}/`)
+          .join("\n");
+        continue;
+      }
+      if (line.startsWith("mv ")) {
+        const [from, to] = quoted;
+        if (!from || !to) continue;
+        for (const [key, value] of [...this.files.entries()]) {
+          if (key === from || key.startsWith(`${from}/`)) {
+            this.files.delete(key);
+            this.files.set(`${to}${key.slice(from.length)}`, value);
+          }
+        }
+        continue;
+      }
+      if (line.startsWith("rm -")) {
+        for (const target of quoted) {
+          for (const key of [...this.files.keys()]) {
+            if (key === target || key.startsWith(`${target}/`)) this.files.delete(key);
+          }
+        }
+      }
+    }
+    return { exitCode: 0, stdout, stderr: "" };
   }
 
   async listCheckpoints(): Promise<readonly SpriteCheckpointInfo[]> {
@@ -141,12 +190,22 @@ class FakeSprite implements SpriteInstance {
     this.files.delete("/var/lib/pi-bot/output.json");
   }
 
+  bundlePointer(): { digest: string; bundleDir: string; etag: string } | null {
+    const raw = this.files.get("/opt/pi-bot/magpie/current.json")?.data;
+    return raw ? (JSON.parse(raw.toString("utf8")) as { digest: string; bundleDir: string; etag: string }) : null;
+  }
+
   async exec(command: string, options?: SpriteExecOptions): Promise<SpriteExecOutput> {
     this.commands.push({
       kind: "exec",
       cmd: command,
       ...(options?.env ? { env: options.env } : {}),
     });
+
+    const shell = this.runBundleCommand(command);
+    if (shell.stdout.length > 0) {
+      return shell;
+    }
 
     if (command.startsWith("rm ")) {
       for (const token of command.split(/\s+/)) {
@@ -162,14 +221,14 @@ class FakeSprite implements SpriteInstance {
     }
 
     if (command.includes("materialize")) {
-      const matRaw = this.files.get("/var/lib/pi-bot/materialize.json")?.toString("utf8");
+      const matRaw = this.files.get("/var/lib/pi-bot/materialize.json")?.data.toString("utf8");
       if (matRaw) {
         this.seenMaterializePayloads.push(JSON.parse(matRaw) as MaterializePayload);
       }
-      this.files.set(
-        "/var/lib/pi-bot/materialize-out.json",
-        Buffer.from(JSON.stringify({ sha: "base-sha-1", method: "git", fileCount: 3 }), "utf8"),
-      );
+      this.files.set("/var/lib/pi-bot/materialize-out.json", {
+        data: Buffer.from(JSON.stringify({ sha: "base-sha-1", method: "git", fileCount: 3 }), "utf8"),
+        order: ++this.writeOrder,
+      });
     }
     return { exitCode: 0, stdout: "ok", stderr: "" };
   }
@@ -189,20 +248,23 @@ class FakeSprite implements SpriteInstance {
       return { exitCode: 0, stdout: "", stderr: "" };
     }
 
-    const taskRaw = this.files.get("/var/lib/pi-bot/task.json")?.toString("utf8");
+    const taskRaw = this.files.get("/var/lib/pi-bot/task.json")?.data.toString("utf8");
     const task = taskRaw ? (JSON.parse(taskRaw) as RunnerTaskPayload) : undefined;
     if (task) this.seenPayloads.push(task);
 
-    const prior = this.files.get("/var/lib/pi-bot/session.sqlite");
+    const prior = this.files.get("/var/lib/pi-bot/session.sqlite")?.data;
     const updated = await createOrUpdateSqliteBuf(prior, task?.requestId ?? "req");
-    this.files.set("/var/lib/pi-bot/session.sqlite", updated.buf);
+    this.files.set("/var/lib/pi-bot/session.sqlite", { data: updated.buf, order: ++this.writeOrder });
 
     const output: RunnerTaskResult = {
       success: true,
       response: `Answered turn ${updated.turnCount} using ${task?.gateway.modelId} (fork=${task?.isForkPr}, targetSha=${task?.targetSha})`,
       syncMethod: "none",
     };
-    this.files.set("/var/lib/pi-bot/output.json", Buffer.from(JSON.stringify(output), "utf8"));
+    this.files.set("/var/lib/pi-bot/output.json", {
+      data: Buffer.from(JSON.stringify(output), "utf8"),
+      order: ++this.writeOrder,
+    });
     return { exitCode: 0, stdout: "", stderr: "" };
   }
 }
@@ -361,6 +423,10 @@ function makeEnv(tmpDir: string, runnerPath: string, pem: string, overrides: Par
     magpiePolicyMode: "legacy",
     magpieDefaultSkills: null,
     magpieAgentId: "pi",
+    magpieBundleFallback: "last-known-good",
+    magpieBundleMaxBytes: 16 * 1024 * 1024,
+    magpieBundleMaxFiles: 512,
+    magpieBundleMaxFileBytes: 1024 * 1024,
     onboardingIncludeToken: true,
     syncPollTickSeconds: 30,
     botTrigger: "/pi",
@@ -539,9 +605,12 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       name: "fly-pi-bot[bot]",
       email: "362791501+fly-pi-bot[bot]@users.noreply.github.com",
     });
-    expect(sprite.files.get("/opt/pi-bot/magpie/AGENTS.md")?.toString("utf8")).toBe(
+    const bundlePointer = sprite.bundlePointer()!;
+    expect(bundlePointer.bundleDir).toBe(`/opt/pi-bot/magpie/bundles/${bundlePointer.digest}`);
+    expect(sprite.files.get(`${bundlePointer.bundleDir}/AGENTS.md`)?.data.toString("utf8")).toBe(
       "Synced Magpie AGENTS instructions",
     );
+    expect(sprite.seenPayloads[0]?.magpieBundleDigest).toBe(bundlePointer.digest);
     expect(db.getRepoSprite("acme/app")).toMatchObject({
       baseCheckpointId: "v1",
       repoRev: "base-sha-1",
@@ -811,12 +880,13 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
 
     expect(sprite.seenPayloads[0]?.gateway.modelId).toBe("claude-sonnet-4-6");
     expect(sprite.seenPayloads[0]?.gateway.baseUrl).toBe("http://magpie-gateway.flycast");
+    const firstBundle = sprite.bundlePointer()!;
     expect(
-      sprite.files.get("/opt/pi-bot/magpie/skills/review-skill/SKILL.md")?.toString("utf8"),
+      sprite.files.get(`${firstBundle.bundleDir}/skills/review-skill/SKILL.md`)?.data.toString("utf8"),
     ).toContain("review-skill");
-    expect(sprite.files.has("/opt/pi-bot/magpie/skills/deploy-skill/SKILL.md")).toBe(false);
+    expect(sprite.files.has(`${firstBundle.bundleDir}/skills/deploy-skill/SKILL.md`)).toBe(false);
     const manifest = JSON.parse(
-      sprite.files.get("/opt/pi-bot/magpie/manifest.json")!.toString("utf8"),
+      sprite.files.get(`${firstBundle.bundleDir}/manifest.json`)!.data.toString("utf8"),
     ) as { policy: { mode: string; version: number; allowedSkills: string[] }; skills: unknown[] };
     expect(manifest.policy).toMatchObject({
       mode: "centralized",
@@ -843,8 +913,10 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
 
     expect(sprite.checkpoints).toHaveLength(2);
     expect(sprite.seenPayloads[1]?.gateway.modelId).toBe("claude-opus-4-6");
+    const tightenedBundle = sprite.bundlePointer()!;
+    expect(tightenedBundle.digest).not.toBe(firstBundle.digest);
     const tightenedManifest = JSON.parse(
-      sprite.files.get("/opt/pi-bot/magpie/manifest.json")!.toString("utf8"),
+      sprite.files.get(`${tightenedBundle.bundleDir}/manifest.json`)!.data.toString("utf8"),
     ) as { policy: { version: number; allowedSkills: string[] }; skills: unknown[] };
     expect(tightenedManifest.policy).toMatchObject({ version: 2, allowedSkills: [] });
     expect(tightenedManifest.skills).toEqual([]);
@@ -864,6 +936,141 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
 
     expect(sprite.seenPayloads).toHaveLength(2);
     expect(github.comments.at(-1)?.body).toContain("disabled by Magpie policy");
+
+    await orchestrator.stop();
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("refreshes the runtime Magpie bundle without rebuilding the checkpoint and falls back to last-known-good", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-bundle-orch-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const env = makeEnv(tmpDir, runnerPath, pem, {
+      magpiePolicyMode: "centralized",
+      magpieDefaultModel: "claude-sonnet-4-6",
+      magpieGatewayKey: "sk-env-only",
+    });
+
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    const sprite = new FakeSprite("pi-acme-bundle");
+    const logs: string[] = [];
+
+    let etag = '"lib-r1"';
+    let skillName = "review-skill";
+    let libraryDown = false;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.includes("/v1/magpie/library")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (libraryDown) throw new Error("magpie-gateway unreachable");
+      const ifNoneMatch = new Headers(init?.headers as HeadersInit).get("if-none-match");
+      if (ifNoneMatch === etag) {
+        return new Response(null, { status: 304, headers: { ETag: etag } });
+      }
+      return new Response(
+        JSON.stringify({
+          instructions: { active: "default" },
+          texts: { default: `Central instructions ${etag}` },
+          skills: [
+            {
+              name: skillName,
+              files: { "SKILL.md": Buffer.from(`# ${skillName}\n`, "utf8").toString("base64") },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json", ETag: etag } },
+      );
+    };
+
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites: { ensureSprite: async () => ({ sprite, created: false }) },
+      fetchImpl: mockFetch,
+      toolkitInstaller: async () => {},
+      log: (msg) => logs.push(msg),
+    });
+
+    db.upsertMagpiePolicy({
+      repoFullName: "acme/app",
+      enabled: true,
+      modelOverride: null,
+      allowedSkills: null,
+      instructionsActive: null,
+      updatedBy: "ops",
+    });
+
+    const enqueue = (deliveryId: string, issueNumber: number) =>
+      db.enqueueJob({
+        kind: "mention",
+        deliveryId,
+        installationId: 1,
+        owner: "acme",
+        repo: "app",
+        repoFullName: "acme/app",
+        issueNumber,
+        isPullRequest: false,
+        title: "T",
+        issueBody: "B",
+        actor: "alice",
+        userPrompt: "go",
+        triggerItemType: "issue_comment",
+        triggerCommentId: 1,
+      });
+
+    // `kick()` is idempotent and also covers the window where the worker for the same repository
+    // is still draining, so poll while kicking instead of relying on a fixed sleep.
+    const waitFor = async (predicate: () => boolean, timeoutMs = 15_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate() && Date.now() < deadline) {
+        orchestrator.kick();
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    };
+
+    enqueue("del-b1", 51);
+    orchestrator.kick();
+    await waitFor(() => sprite.seenPayloads.length === 1);
+
+    const firstPointer = sprite.bundlePointer()!;
+    expect(firstPointer.etag).toBe('"lib-r1"');
+    expect(sprite.checkpoints).toHaveLength(1);
+    expect(sprite.seenPayloads[0]?.magpieBundleDigest).toBe(firstPointer.digest);
+    expect(sprite.files.has(`${firstPointer.bundleDir}/skills/review-skill/SKILL.md`)).toBe(true);
+
+    // A library revision is picked up at task start without rebuilding the base checkpoint.
+    etag = '"lib-r2"';
+    skillName = "deploy-skill";
+    enqueue("del-b2", 52);
+    orchestrator.kick();
+    await waitFor(() => sprite.seenPayloads.length === 2);
+
+    expect(sprite.checkpoints).toHaveLength(1);
+    const secondPointer = sprite.bundlePointer()!;
+    expect(secondPointer.etag).toBe('"lib-r2"');
+    expect(secondPointer.digest).not.toBe(firstPointer.digest);
+    expect(sprite.seenPayloads[1]?.magpieBundleDigest).toBe(secondPointer.digest);
+    expect(sprite.files.has(`${secondPointer.bundleDir}/skills/deploy-skill/SKILL.md`)).toBe(true);
+    // The previous immutable bundle is still on disk for debugging/rollback.
+    expect(sprite.files.has(`${firstPointer.bundleDir}/skills/review-skill/SKILL.md`)).toBe(true);
+
+    // A Magpie outage keeps the last-known-good bundle and still runs the task.
+    libraryDown = true;
+    enqueue("del-b3", 53);
+    orchestrator.kick();
+    await waitFor(() => sprite.seenPayloads.length === 3);
+
+    expect(sprite.seenPayloads[2]?.magpieBundleDigest).toBe(secondPointer.digest);
+    expect(sprite.bundlePointer()?.digest).toBe(secondPointer.digest);
+    expect(github.comments.at(-1)?.body).toContain("Answered turn");
+    expect(logs.some((line) => line.includes("magpie_bundle_last_known_good"))).toBe(true);
 
     await orchestrator.stop();
     db.close();
@@ -958,7 +1165,7 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     const sprite = new FakeSprite("pi-acme-app-12345678");
     const spriteCheckpoint = await sprite.createCheckpoint("init");
     const newerSession = await createOrUpdateSqliteBuf(oldSession.buf, "salvaged-turn", 5);
-    sprite.files.set("/var/lib/pi-bot/session.sqlite", newerSession.buf);
+    sprite.files.set("/var/lib/pi-bot/session.sqlite", { data: newerSession.buf, order: 1 });
     const expectedRunnerHash = createHash("sha256")
       .update("console.log('runner');")
       .digest("hex")
@@ -1626,16 +1833,16 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
         }
         const res = await super.execFile(file, args, options);
         if (args.includes("run-task") && nextSteeredIds.length > 0) {
-          const outBuf = this.files.get("/var/lib/pi-bot/output.json");
+          const outBuf = this.files.get("/var/lib/pi-bot/output.json")?.data;
           if (outBuf) {
             const parsed = JSON.parse(outBuf.toString("utf8")) as RunnerTaskResult;
-            this.files.set(
-              "/var/lib/pi-bot/output.json",
-              Buffer.from(
+            this.files.set("/var/lib/pi-bot/output.json", {
+              data: Buffer.from(
                 JSON.stringify({ ...parsed, steeredDeliveryIds: nextSteeredIds }),
                 "utf8",
               ),
-            );
+              order: ++this.writeOrder,
+            });
           }
           nextSteeredIds = [];
         }
@@ -1738,7 +1945,7 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
 
     const steerFiles = [...sprite.files.keys()].filter((k) => k.startsWith("/var/lib/pi-bot/steer/"));
     expect(steerFiles).toHaveLength(1);
-    expect(sprite.files.get(steerFiles[0]!)!.toString("utf8")).toContain(
+    expect(sprite.files.get(steerFiles[0]!)!.data.toString("utf8")).toContain(
       "steer this into active turn",
     );
 
@@ -1804,7 +2011,7 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       ): Promise<{ readonly sessionId: string }> {
         this.sessionSeq += 1;
         const sessionId = String(this.sessionSeq);
-        const taskRaw = this.files.get("/var/lib/pi-bot/task.json")?.toString("utf8");
+        const taskRaw = this.files.get("/var/lib/pi-bot/task.json")?.data.toString("utf8");
         const task = JSON.parse(taskRaw ?? "{}") as RunnerTaskPayload;
         this.seenPayloads.push(task);
         this.detachedStarts.push({
@@ -1823,9 +2030,8 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
         const pid = 10_000 + this.sessionSeq;
         this.alivePids.add(pid);
         if (task.callback && task.runningStatePath) {
-          this.files.set(
-            task.runningStatePath,
-            Buffer.from(
+          this.files.set(task.runningStatePath, {
+            data: Buffer.from(
               JSON.stringify({
                 jobId: task.callback.jobId,
                 attempt: task.callback.attempt,
@@ -1835,7 +2041,8 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
               }),
               "utf8",
             ),
-          );
+            order: ++this.writeOrder,
+          });
         }
         return { sessionId };
       }
@@ -2332,13 +2539,12 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       async startDetachedSession(): Promise<{ readonly sessionId: string }> {
         this.sessionSeq += 1;
         const sessionId = String(this.sessionSeq);
-        const taskRaw = this.files.get("/var/lib/pi-bot/task.json")?.toString("utf8");
+        const taskRaw = this.files.get("/var/lib/pi-bot/task.json")?.data.toString("utf8");
         const task = JSON.parse(taskRaw ?? "{}") as RunnerTaskPayload;
         this.seenPayloads.push(task);
         if (task.callback && task.runningStatePath) {
-          this.files.set(
-            task.runningStatePath,
-            Buffer.from(
+          this.files.set(task.runningStatePath, {
+            data: Buffer.from(
               JSON.stringify({
                 jobId: task.callback.jobId,
                 attempt: task.callback.attempt,
@@ -2348,7 +2554,8 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
               }),
               "utf8",
             ),
-          );
+            order: ++this.writeOrder,
+          });
         }
         return { sessionId };
       }

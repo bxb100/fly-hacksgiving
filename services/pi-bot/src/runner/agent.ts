@@ -29,7 +29,11 @@ import type {
   RunnerTaskResult,
   SteerMessagePayload,
 } from "../shared/protocol.js";
-import { loadContextFiles, loadMagpieContext } from "./context-files.js";
+import {
+  loadContextFiles,
+  loadMagpieContext,
+  loadMagpieSkillInstructions,
+} from "./context-files.js";
 import {
   buildGitBashEnv,
   commitAndPushChanges,
@@ -610,7 +614,9 @@ export async function executeAgentTask(
   // Load repository instruction files from the trusted default-branch base snapshot
   // BEFORE syncing target PR/branch edits into the workspace.
   const contextFiles = await loadContextFiles(payload.repoDir);
-  const magpieContext = await loadMagpieContext(payload.magpieDir ?? "/opt/pi-bot/magpie");
+  const magpieContext = await loadMagpieContext(payload.magpieDir ?? "/opt/pi-bot/magpie", {
+    ...(payload.magpieBundleDigest ? { digest: payload.magpieBundleDigest } : {}),
+  });
 
   const mcpTools: Array<ReturnType<typeof defineTool>> = [];
   if (payload.magpieMcpEnabled !== false) {
@@ -778,6 +784,34 @@ export async function executeAgentTask(
     },
   });
 
+  const magpieSkillTool = defineTool({
+    name: "magpie_skill",
+    description:
+      "Read the SKILL.md of a Magpie skill listed in the `magpie_skills` section. Returns the instructions verbatim (byte-capped and digest-verified).",
+    parameters: obj({
+      name: str({ description: "Skill name as listed in `magpie_skills`" }),
+    }),
+    replay: "safe",
+    execute: async (args) => {
+      const loaded = await loadMagpieSkillInstructions(magpieContext, args.name);
+      if (!loaded.ok) {
+        return { output: [{ type: "text", text: loaded.error }], isError: true };
+      }
+      return {
+        output: [
+          {
+            type: "text",
+            text: [
+              `<magpie_skill name="${loaded.name}">`,
+              loaded.text,
+              "</magpie_skill>",
+            ].join("\n"),
+          },
+        ],
+      };
+    },
+  });
+
   const publishTool = defineTool({
     name: "github_publish_changes",
     description:
@@ -873,7 +907,7 @@ export async function executeAgentTask(
 
   const builtinExtension = defineExtension({
     name: "pi-bot",
-    tools: [githubApiTool, publishTool, ...mcpTools],
+    tools: [githubApiTool, publishTool, magpieSkillTool, ...mcpTools],
     sections: [
       section("preamble", () =>
         [
@@ -895,11 +929,13 @@ export async function executeAgentTask(
         ? [
             section("magpie_skills", () =>
               [
-                "Synced Magpie skills available in this Sprite (read `SKILL.md` before using):",
+                "Synced Magpie skills available in this Sprite. Read a skill's `SKILL.md` with `magpie_skill({ name })` before using it:",
                 ...magpieContext.skills.map(
-                  (skill) =>
-                    `- **${skill.name}** (\`${skill.path}/SKILL.md\`)${skill.note ? `: ${skill.note}` : ""}`,
+                  (skill) => `- **${skill.name}**${skill.note ? `: ${skill.note}` : ""}`,
                 ),
+                ...(magpieContext.bundleDigest
+                  ? [`Bundle digest: \`${magpieContext.bundleDigest}\``]
+                  : []),
               ].join("\n"),
             ),
           ]

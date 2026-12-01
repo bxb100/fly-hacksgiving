@@ -111,7 +111,21 @@ Phase 1 of the proposed sequence is implemented on the stacked policy branch:
 - The policy fingerprint participates in base-checkpoint invalidation, so tightening an allowlist rebuilds the checkpoint instead of reusing a stale library.
 - `npm run policy -- list|show|set|audit` manages policy locally on the control-plane Machine; the CLI opens the database without crash-loop recovery so it cannot requeue jobs owned by a live server.
 
-Still deferred to later phases: ETag-backed runtime bundle materialization with atomic `current` switching and last-known-good fallback, on-demand `SKILL.md` loading with byte caps, path/size validation of bundles, and the authenticated Magpie change signal.
+## Implementation Status (Phase 2)
+
+Phase 2 (runtime bundle materialization and on-demand skills) is implemented on the stacked bundle branch:
+
+- `ensureMagpieBundle` runs at task start and, before the base checkpoint is first built: it reads `current.json`, sends the recorded ETag as `If-None-Match`, reuses the active bundle on `304 Not Modified` (or identical content digest), and otherwise materializes a new bundle.
+- Layout is content-addressed: `bundles/<16-hex-digest>/` holds `manifest.json`, optional `AGENTS.md`, and `skills/<name>/...`; `current.json` is written to a temporary file and renamed with `mv -f`, so a reader never observes a half-written pointer. The previous bundle stays in place until the switch succeeds, and only the last 3 versions are retained.
+- Per-file writes replace the earlier "write a manifest and hope" flow: files go into `.staging-<digest>-<pid>-<ts>` first and are promoted with a single directory rename, so a failed transfer leaves the active bundle intact.
+- Validation happens in the control plane before any Sprite write: absolute paths, `..` traversal, backslashes, NUL bytes, duplicate paths, unsafe skill names, per-file size, file count, and total byte budgets are rejected; only files listed in the validated set may be materialized mode `0755`.
+- The manifest records the policy stamp (mode, version, fingerprint, resolved allowlist). A cached or last-known-good bundle is reusable only when `policy.fingerprint` matches, so tightening an allowlist or disabling a repository can never be satisfied by stale content.
+- Fallback policy is explicit via `MAGPIE_BUNDLE_FALLBACK`: `last-known-good` (default) reuses the active bundle under the same fingerprint, and only degrades to an empty bundle when nothing has ever been built for the current policy, logging `magpie_bundle_degraded`; `fail` aborts the task. Every outcome logs the selected digest and, for stale content, `staleSeconds`.
+- Skill loading is on-demand: the prompt lists only names/notes plus the pinned bundle digest, and the runner exposes a `magpie_skill({ name })` tool that reads `SKILL.md`, caps it at 16 KiB, confines the read to the bundle, and verifies the sha256 recorded in the manifest (a modified file is rejected, not trusted).
+- The task payload carries `magpieBundleDigest`, and `loadMagpieContext` prefers that pinned digest over the live pointer, so a run cannot observe mixed instruction/skill versions. The legacy `AGENTS.md` + `manifest.json` layout still loads for old checkpoints.
+- Covered by tests for path/size/budget rejection, allowlist filtering and missing skills, digest stability, ETag `304` reuse, atomic pointer switch plus retained prior versions, malformed revisions keeping the active bundle, pruning, tampered-pointer rejection, policy-change invalidation, and `SKILL.md` truncation/digest mismatch.
+
+Still deferred to later phases: the authenticated Magpie change signal, canary rollout/rollback by bundle digest, and removal of Configure/Sync PR creation.
 
 ## Decision
 
