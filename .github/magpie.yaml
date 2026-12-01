@@ -1,4 +1,12 @@
 model: group/auto
+decision:
+  enabled: true
+  api: system-one
+  model: typesafe/jev-latest
+  timeout_ms: 15000
+  min_confidence: 0.6
+  min_probability: 0.7
+  noul_threshold: 0.5
 reply:
   debounce_ms: 2500
   in_flight_mode: steer
@@ -6,14 +14,6 @@ reply:
     explicit_trigger_only: false
     same_actor_only: false
     max_steers_per_turn: 3
-  triage:
-    enabled: true
-    api: system-one
-    model: typesafe/jev-latest
-    timeout_ms: 15000
-    min_confidence: 0.6
-    min_probability: 0.7
-    noul_threshold: 0.5
 sync:
   interval_minutes: 3
   library_etag: '"a1ec837fb6569c874c67176afd9d96d3"'
