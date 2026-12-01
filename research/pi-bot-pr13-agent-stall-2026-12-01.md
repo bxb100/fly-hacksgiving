@@ -204,3 +204,26 @@ Risk: while paused, the control plane's lease (`max(900s, 1200s + 180s)`, 23 min
 - Validation: `npm run typecheck`, `npm run build`, and full `npx vitest run` (59/59) pass. Production is still running the old runner image until the next `pi-bot` deploy; job 43 is being kept alive by the manual hold described above.
 
 Job 43 completed successfully at 11:47Z and posted both the conflict-resolution summary and the final branch/commit details to PR #15. The manual `pi-bot-job-43-manual` hold was deleted at 12:05Z.
+
+## Flycast-Only Gateway Routing and Auto-Suspend (2026-12-02)
+
+The gateway was switched back to Flycast-only routing so Fly native auto-suspend can manage cost:
+
+- `services/magpie/fly.toml`: `auto_stop_machines = "suspend"`, `auto_start_machines = true`, `min_machines_running = 0`.
+- `services/pi-bot/fly.toml`: `MAGPIE_GATEWAY_URL = "http://magpie-gateway.flycast"`.
+- `pi-bot` performs a best-effort gateway warm-up (`GET /v1/models`, 30-second budget) right before syncing the Magpie library during base-snapshot rebuilds and concurrently with post-restore task preparation before runner dispatch, logging the result as `gateway_prewarm`.
+
+A Sprite probe confirmed both names resolve from the Sprite; both returned the gateway's normal `401` without a key:
+
+```text
+magpie-gateway.flycast -> fdaa:2:46f0:0:1::5       (Fly Proxy)
+magpie-gateway.internal -> fdaa:2:46f0:a7b:6c6:cf29:d77f:2 (Machine)
+```
+
+Production verification:
+
+- The gateway started at 16:33:13Z and Fly logged `autosuspending` at 16:38:47Z, then `Virtual machine has been suspended` at 16:38:48Z (~5m35s idle).
+- A Flycast request from the existing Sprite resumed the Machine at 16:41:51Z; the request returned the normal `401` in 1.25s, and Fly logged `machine became reachable in 8.5ms` after the snapshot restore.
+- A cold Sprite needs its `fly6pn` and `fly6pn-dns` services started before `magpie-gateway.flycast` resolves; `waitForFly6pnReady` performs that step for real jobs.
+
+Tradeoff: model SSE now traverses Fly Proxy. The proxy's non-configurable 30-second `TCP_USER_TIMEOUT` resets a stream when the client leaves its receive window at zero for 30 seconds. The runner must keep draining responses; keeping the gateway warm with direct 6PN avoids this timer but prevents Fly auto-suspend from seeing active traffic.

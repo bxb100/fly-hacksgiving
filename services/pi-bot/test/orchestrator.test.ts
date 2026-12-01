@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ControlDb } from "../src/server/db.js";
 import { MAGPIE_CONFIG_PATH } from "../src/server/magpie-config.js";
@@ -892,4 +892,179 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     db.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
+
+  it("orders gateway prewarm around snapshot rebuilds/restores and cancels prewarm on stop", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-prewarm-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const env = makeEnv(tmpDir, runnerPath, pem);
+
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    github.fileContents.set(`main:${MAGPIE_CONFIG_PATH}`, "model: claude-sonnet-4-6\n");
+
+    const timeline: string[] = [];
+    const baseSprite = new FakeSprite("pi-acme-app-prewarm");
+    const sprite: typeof baseSprite = Object.assign(baseSprite, {
+      exec: async (command: string, options?: Parameters<FakeSprite["exec"]>[1]) => {
+        if (command.includes("bootstrap-railpack")) {
+          timeline.push("bootstrap-railpack");
+        }
+        return await FakeSprite.prototype.exec.call(baseSprite, command, options);
+      },
+      restoreCheckpoint: async (checkpointId: string) => {
+        timeline.push(`restore:${checkpointId}`);
+        return await FakeSprite.prototype.restoreCheckpoint.call(baseSprite, checkpointId);
+      },
+      execFile: async (
+        file: string,
+        args: readonly string[],
+        options?: Parameters<FakeSprite["execFile"]>[2],
+      ) => {
+        if (args.includes("run-task")) {
+          timeline.push("run-task");
+        }
+        return await FakeSprite.prototype.execFile.call(baseSprite, file, args, options);
+      },
+    });
+
+    let failPrewarm = false;
+    let holdPrewarm = false;
+    let prewarmStartedResolve: (() => void) | undefined;
+    let prewarmStarted = new Promise<void>((r) => {
+      prewarmStartedResolve = r;
+    });
+
+    const logs: string[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/v1/models")) {
+        timeline.push("prewarm:/v1/models");
+        prewarmStartedResolve?.();
+        if (holdPrewarm) {
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          });
+        }
+        return new Response(failPrewarm ? "starting" : "Unauthorized", {
+          status: failPrewarm ? 503 : 401,
+        });
+      }
+      if (url.includes("/v1/magpie/library")) {
+        timeline.push("fetch-library");
+        return new Response(JSON.stringify({ instructions: {}, texts: {}, skills: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", ETag: '"lib-v1"' },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites: { ensureSprite: async () => ({ sprite, created: false }) },
+      fetchImpl: mockFetch,
+      toolkitInstaller: async () => {},
+      log: (msg) => logs.push(msg),
+    });
+
+    // 1. refresh_snapshot runs prewarm AFTER bootstrap-railpack and BEFORE fetch-library.
+    const refreshEnqueue = db.enqueueJob({
+      kind: "refresh_snapshot",
+      deliveryId: "refresh-order-1",
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      defaultBranch: "main",
+      targetSha: "sha-1",
+      reason: "test",
+    });
+    orchestrator.kick();
+    await vi.waitFor(() => {
+      expect(db.getJob(refreshEnqueue.id)?.status).toBe("done");
+    });
+
+    const bootstrapIdx = timeline.indexOf("bootstrap-railpack");
+    const prewarmIdx = timeline.indexOf("prewarm:/v1/models");
+    const libIdx = timeline.indexOf("fetch-library");
+    expect(bootstrapIdx).toBeGreaterThanOrEqual(0);
+    expect(prewarmIdx).toBeGreaterThan(bootstrapIdx);
+    expect(libIdx).toBeGreaterThan(prewarmIdx);
+
+    // 2. Mention job with existing checkpoint runs prewarm AFTER restoreCheckpoint and BEFORE run-task,
+    //    and still succeeds if prewarm fails.
+    timeline.length = 0;
+    failPrewarm = true;
+    const mentionEnqueue = db.enqueueJob({
+      kind: "mention",
+      deliveryId: "mention-order-1",
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 42,
+      isPullRequest: false,
+      title: "Test prewarm",
+      issueBody: "",
+      actor: "alice",
+      userPrompt: "ping",
+      viaTrigger: true,
+      triggerItemType: "issue_comment",
+    });
+    orchestrator.kick();
+    await vi.waitFor(
+      () => {
+        expect(db.getJob(mentionEnqueue.id)?.status).toBe("done");
+      },
+      { timeout: 40_000 },
+    );
+
+    const restoreIdx = timeline.findIndex((t) => t.startsWith("restore:"));
+    const mentionPrewarmIdx = timeline.indexOf("prewarm:/v1/models");
+    const runTaskIdx = timeline.indexOf("run-task");
+    expect(restoreIdx).toBeGreaterThanOrEqual(0);
+    expect(mentionPrewarmIdx).toBeGreaterThan(restoreIdx);
+    expect(runTaskIdx).toBeGreaterThan(mentionPrewarmIdx);
+    expect(logs.some((line) => line.includes('"event":"gateway_prewarm"') && line.includes('"ok":false'))).toBe(true);
+
+    // 3. orchestrator.stop() aborts an in-flight refresh_snapshot prewarm promptly without marking failed.
+    timeline.length = 0;
+    failPrewarm = false;
+    holdPrewarm = true;
+    prewarmStarted = new Promise<void>((r) => {
+      prewarmStartedResolve = r;
+    });
+    const refreshStopEnqueue = db.enqueueJob({
+      kind: "refresh_snapshot",
+      deliveryId: "refresh-stop-2",
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      defaultBranch: "main",
+      targetSha: "sha-2",
+      reason: "test-stop",
+    });
+    orchestrator.kick();
+    await prewarmStarted;
+
+    const stopStartedAt = Date.now();
+    await orchestrator.stop(2_000);
+    expect(Date.now() - stopStartedAt).toBeLessThan(1_500);
+    expect(db.getJob(refreshStopEnqueue.id)?.status).toBe("queued");
+
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }, 45_000);
 });

@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 import { redactSensitiveText } from "../shared/http.js";
 import type {
+  GitIdentity,
   RefreshGithubTokenRequestPayload,
   RequestGithubTokenPermissionsPayload,
   RunnerTaskPayload,
@@ -20,6 +21,7 @@ import {
 } from "./db.js";
 import type { evaluatePermissionDecision } from "./decision.js";
 import type { BotEnv } from "./env.js";
+import { warmMagpieGateway } from "./gateway-warm.js";
 import {
   GitHubAppClient,
   type GitHubReaction,
@@ -162,6 +164,7 @@ export class JobOrchestrator {
       github: deps.github,
       ...(deps.toolkitInstaller ? { toolkitInstaller: deps.toolkitInstaller } : {}),
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      prewarmGateway: (url, signal) => this.prewarmGateway(url, signal),
       logEvent,
     });
 
@@ -186,6 +189,21 @@ export class JobOrchestrator {
       ...(deps.maxPermissionRequestsPerAttempt !== undefined
         ? { maxPermissionRequestsPerAttempt: deps.maxPermissionRequestsPerAttempt }
         : {}),
+    });
+  }
+
+  private async prewarmGateway(gatewayUrl: string, signal?: AbortSignal): Promise<void> {
+    const result = await warmMagpieGateway(gatewayUrl, {
+      ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    this.logEvent("gateway_prewarm", {
+      url: gatewayUrl,
+      ok: result.ok,
+      attempts: result.attempts,
+      durationMs: result.durationMs,
+      ...(result.status !== undefined ? { status: result.status } : {}),
+      ...(result.error !== undefined ? { error: result.error } : {}),
     });
   }
 
@@ -610,6 +628,7 @@ export class JobOrchestrator {
     job: JobRecord,
     p: RefreshSnapshotJobPayload,
     startedAt: number,
+    signal: AbortSignal,
   ): Promise<void> {
     const magpieRaw = await this.deps.github.getFileContent(
       p.installationId,
@@ -645,6 +664,7 @@ export class JobOrchestrator {
       gatewayUrl: gatewayConfig.baseUrl,
       gatewayToken,
       runnerHash,
+      signal,
       onPhase: (j, phase) => this.setPhase(j, phase),
     });
 
@@ -828,77 +848,99 @@ export class JobOrchestrator {
         onPhase: (j, phase) => this.setPhase(j, phase),
       });
 
-      const hostSession = await this.runtime.readHostSessionForPush(
-        hostThreadDb,
-        p.repoFullName,
-        p.issueNumber,
-      );
-      const isFirstTurn = hostSession === null;
-      if (hostSession) {
-        await sprite.writeFile("/var/lib/pi-bot/session.sqlite", hostSession.bytes, 0o600);
-      }
-
-      const claimed = this.deps.db.claimThreadMessagesForJob(
-        p.repoFullName,
-        p.issueNumber,
-        job.id,
-      );
-      claimedRequests = claimed.requests;
-      claimedCandidates = claimed.candidates;
-
-      const mergedRequests =
-        claimedRequests.length > 0
-          ? claimedRequests.map((msg) => ({
-              actor: msg.actor,
-              userPrompt: msg.userPrompt,
-              ...(msg.reviewCommentPath ? { reviewCommentPath: msg.reviewCommentPath } : {}),
-              ...(msg.reviewCommentLine !== null
-                ? { reviewCommentLine: msg.reviewCommentLine }
-                : {}),
-              ...(msg.reviewCommentDiffHunk
-                ? { reviewCommentDiffHunk: msg.reviewCommentDiffHunk }
-                : {}),
-            }))
-          : undefined;
-
-      const candidateContext =
-        claimedCandidates.length > 0
-          ? claimedCandidates.map((msg) => ({
-              actor: msg.actor,
-              body: msg.rawBody || msg.userPrompt,
-              createdAt: msg.createdAt,
-              ...(msg.reviewCommentPath ? { reviewCommentPath: msg.reviewCommentPath } : {}),
-              ...(msg.reviewCommentLine !== null
-                ? { reviewCommentLine: msg.reviewCommentLine }
-                : {}),
-            }))
-          : undefined;
-
-      const prompt = buildAgentPrompt({
-        repoFullName: p.repoFullName,
-        issueNumber: p.issueNumber,
-        isPullRequest: p.isPullRequest,
-        isFirstTurn,
-        title: p.title,
-        issueBody: p.issueBody,
-        actor: p.actor,
-        userPrompt: p.userPrompt,
-        ...(p.isPullRequest ? { baseBranch, headBranch: targetBranch } : {}),
-        ...(prDiff ? { prDiff } : {}),
-        ...(p.reviewCommentPath ? { reviewCommentPath: p.reviewCommentPath } : {}),
-        ...(p.reviewCommentLine !== undefined ? { reviewCommentLine: p.reviewCommentLine } : {}),
-        ...(p.reviewCommentDiffHunk ? { reviewCommentDiffHunk: p.reviewCommentDiffHunk } : {}),
-        ...(mergedRequests ? { mergedRequests } : {}),
-        ...(candidateContext ? { candidateContext } : {}),
-      });
-
+      const prewarmAbort = new AbortController();
+      const prewarmSignal = AbortSignal.any([controller.signal, prewarmAbort.signal]);
+      const prewarmPromise = this.prewarmGateway(gatewayConfig.baseUrl, prewarmSignal);
+      let prewarmAwaited = false;
+      let prompt: string;
       const steerDir = "/var/lib/pi-bot/steer";
-      if (inFlightMode === "steer") {
-        await sprite.exec(`rm -rf ${steerDir} && mkdir -p ${steerDir}`).catch(() => undefined);
-        await sprite.mkdir(steerDir).catch(() => undefined);
+      let gitIdentity: GitIdentity;
+
+      try {
+        const hostSession = await this.runtime.readHostSessionForPush(
+          hostThreadDb,
+          p.repoFullName,
+          p.issueNumber,
+        );
+        const isFirstTurn = hostSession === null;
+        if (hostSession) {
+          await sprite.writeFile("/var/lib/pi-bot/session.sqlite", hostSession.bytes, 0o600);
+        }
+
+        const claimed = this.deps.db.claimThreadMessagesForJob(
+          p.repoFullName,
+          p.issueNumber,
+          job.id,
+        );
+        claimedRequests = claimed.requests;
+        claimedCandidates = claimed.candidates;
+
+        const mergedRequests =
+          claimedRequests.length > 0
+            ? claimedRequests.map((msg) => ({
+                actor: msg.actor,
+                userPrompt: msg.userPrompt,
+                ...(msg.reviewCommentPath ? { reviewCommentPath: msg.reviewCommentPath } : {}),
+                ...(msg.reviewCommentLine !== null
+                  ? { reviewCommentLine: msg.reviewCommentLine }
+                  : {}),
+                ...(msg.reviewCommentDiffHunk
+                  ? { reviewCommentDiffHunk: msg.reviewCommentDiffHunk }
+                  : {}),
+              }))
+            : undefined;
+
+        const candidateContext =
+          claimedCandidates.length > 0
+            ? claimedCandidates.map((msg) => ({
+                actor: msg.actor,
+                body: msg.rawBody || msg.userPrompt,
+                createdAt: msg.createdAt,
+                ...(msg.reviewCommentPath ? { reviewCommentPath: msg.reviewCommentPath } : {}),
+                ...(msg.reviewCommentLine !== null
+                  ? { reviewCommentLine: msg.reviewCommentLine }
+                  : {}),
+              }))
+            : undefined;
+
+        prompt = buildAgentPrompt({
+          repoFullName: p.repoFullName,
+          issueNumber: p.issueNumber,
+          isPullRequest: p.isPullRequest,
+          isFirstTurn,
+          title: p.title,
+          issueBody: p.issueBody,
+          actor: p.actor,
+          userPrompt: p.userPrompt,
+          ...(p.isPullRequest ? { baseBranch, headBranch: targetBranch } : {}),
+          ...(prDiff ? { prDiff } : {}),
+          ...(p.reviewCommentPath ? { reviewCommentPath: p.reviewCommentPath } : {}),
+          ...(p.reviewCommentLine !== undefined ? { reviewCommentLine: p.reviewCommentLine } : {}),
+          ...(p.reviewCommentDiffHunk ? { reviewCommentDiffHunk: p.reviewCommentDiffHunk } : {}),
+          ...(mergedRequests ? { mergedRequests } : {}),
+          ...(candidateContext ? { candidateContext } : {}),
+        });
+
+        if (inFlightMode === "steer") {
+          await sprite.exec(`rm -rf ${steerDir} && mkdir -p ${steerDir}`).catch(() => undefined);
+          await sprite.mkdir(steerDir).catch(() => undefined);
+        }
+
+        gitIdentity = await this.deps.github.getBotGitIdentity(p.installationId);
+        prewarmAwaited = true;
+        await prewarmPromise;
+      } finally {
+        if (!prewarmAwaited) {
+          prewarmAbort.abort();
+          await prewarmPromise;
+        }
       }
 
-      const gitIdentity = await this.deps.github.getBotGitIdentity(p.installationId);
+      if (this.stopped || controller.signal.aborted) {
+        this.deps.db.finalizeThreadMessagesForJob(job.id, "requeue");
+        return;
+      }
+
       const useAsyncDispatch = this.shouldUseAsyncDispatch(sprite);
       const callbackCreds = useAsyncDispatch ? this.tokens.issueCallbackToken() : undefined;
       const isReadOnlyTask = isForkPr || allowedPublishBranch === null;
@@ -1627,8 +1669,11 @@ export class JobOrchestrator {
     try {
       if (job.payload.kind === "refresh_snapshot") {
         try {
-          await this.processRefreshSnapshotJob(job, job.payload, startedAt);
+          await this.processRefreshSnapshotJob(job, job.payload, startedAt, controller.signal);
         } catch (error) {
+          if (this.stopped) {
+            return;
+          }
           const message = error instanceof Error ? error.message : String(error);
           this.deps.db.failJob(job.id, message, Date.now() - startedAt);
           this.logEvent("snapshot_refresh_failed", {

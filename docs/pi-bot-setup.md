@@ -5,10 +5,10 @@ Deploy `services/pi-bot` on Fly.io to run a `@bot` coding agent backed by **Fly 
 ## 1. Prerequisites
 
 1. A deployed `magpie-gateway` instance (see [services/magpie/README.md](../services/magpie/README.md)) with:
-    - Private Flycast IPv6 allocated (`mise run flycast` in `services/magpie`) if you need Fly Proxy to wake a suspended gateway. Prefer direct 6PN (`http://magpie-gateway.internal:3425`) when the gateway is kept warm with `min_machines_running = 1`.
+    - Private Flycast IPv6 allocated (`mise run flycast` in `services/magpie`) so Fly Proxy can wake a suspended gateway. `services/pi-bot` routes all gateway calls through `http://magpie-gateway.flycast`.
     - `ingress-guard` active so Web UI (`3430`) remains reachable via `MAGPIE_WEB_KEY` while `/v1/*` and `/mcp/*` API routes are restricted to `MAGPIE_API_ALLOW_CIDRS` (`fdaa::/16,127.0.0.0/8,::1/128`), and `:3425` serves LAN/6PN API traffic (`MAGPIE_ALLOW_IPS="fdaa::/16"`).
     - An enabled gateway key (`sk-magpie-key-...`).
-2. A Fly.io organization with Sprites enabled (`SPRITES_TOKEN`, see [Generating `SPRITES_TOKEN`](#generating-sprites_token)) and Sprites Fly6PN enabled when reaching `http://magpie-gateway.internal:3425` from Sprites.
+2. A Fly.io organization with Sprites enabled (`SPRITES_TOKEN`, see [Generating `SPRITES_TOKEN`](#generating-sprites_token)) and Sprites Fly6PN/DNS enabled when reaching `http://magpie-gateway.flycast` from Sprites.
 3. A GitHub App installed on target repositories.
 4. A **GitHub Sprites Connector** configured at your Fly organization level with an access policy allowing `pi-bot` Sprites (name prefix `pi-`, label `managed-by:pi-bot`) to call GitHub API routes.
 
@@ -23,7 +23,7 @@ Repositories are onboarded and kept in sync through Renovate-style Pull Requests
 
 ```yaml
 gateway:
-  url: http://magpie-gateway.internal:3425
+  url: http://magpie-gateway.flycast
   token: sk-magpie-key-...
 model: claude-sonnet-4-6
 allow_users:
@@ -135,14 +135,16 @@ Create a GitHub App with:
 
 ## 5. Connecting `pi-bot` & Sprites to `magpie-gateway`
 
-- **Direct 6PN (Recommended when warm)**: `MAGPIE_GATEWAY_URL=http://magpie-gateway.internal:3425` connects straight to Magpie over Fly 6PN (`fdaa::/16`), bypassing Fly Proxy. Use this with `min_machines_running = 1` on `magpie-gateway`. Fly Proxy enforces a non-configurable `TCP_USER_TIMEOUT` of 30 seconds; long SSE replies whose reader stalls for 30 seconds (for example, while the runner commits a multi-megabyte reasoning burst to SQLite) are reset with `read ECONNRESET` even when `http_options.idle_timeout` is 600.
-- **Flycast (auto-start)**: `MAGPIE_GATEWAY_URL=http://magpie-gateway.flycast` routes traffic through Fly Proxy, which can wake a suspended `magpie-gateway` Machine but is subject to the proxy's 30-second `TCP_USER_TIMEOUT`.
+- **Flycast (default)**: `MAGPIE_GATEWAY_URL=http://magpie-gateway.flycast` routes every control-plane and Sprite gateway call through Fly Proxy. The first request wakes a suspended Machine, and the open SSE stream keeps it awake. `magpie-gateway` uses `auto_stop_machines = "suspend"`, `auto_start_machines = true`, and `min_machines_running = 0`.
+- **Warm-up**: `pi-bot` sends a best-effort `GET /v1/models` to the gateway (right before syncing the Magpie library during base-snapshot rebuilds, and concurrently with post-restore task preparation before runner dispatch) and logs `gateway_prewarm`. A cold-start delay therefore happens off the critical model path; failure is logged and does not abort the job.
+- **Direct 6PN fallback**: `http://magpie-gateway.internal:3425` bypasses Fly Proxy and avoids its 30-second `TCP_USER_TIMEOUT`, but direct `.internal` traffic is invisible to Fly auto-stop and cannot wake a suspended Machine. Use it only when `magpie-gateway` is kept warm with `min_machines_running = 1`.
 - **Gateway Key**: Set `MAGPIE_GATEWAY_KEY` (`sk-magpie-key-...`) as a Fly secret on `pi-bot` (used for onboarding and as fallback when `.github/magpie.yaml` omits `gateway.token`).
 
 ### Gateway Warmth and Timeouts
 
-- `services/magpie/fly.toml` sets `[http_service.http_options] idle_timeout = 600` so long model streams can go longer than Fly's default 60 seconds between chunks. This does **not** lift Fly Proxy's separate, non-configurable 30-second `TCP_USER_TIMEOUT`; use direct 6PN (`http://magpie-gateway.internal:3425`) for long streams.
-- `min_machines_running = 1` is recommended for production. With `auto_stop_machines = "suspend"` and `min_machines_running = 0`, the gateway suspends after idle and the next request pays a cold start; a suspend/resume cycle can also surface as `ECONNRESET` during a long model stream. Setting it to `1` keeps one 1 GB Machine warm at the cost of idle capacity.
+- `services/magpie/fly.toml` sets `[http_service.http_options] idle_timeout = 600` so long model streams can go longer than Fly's default 60 seconds between chunks. This does **not** lift Fly Proxy's separate, non-configurable 30-second `TCP_USER_TIMEOUT`; keep draining the SSE response so the receive window does not stay at zero.
+- `min_machines_running = 0` lets Fly suspend the gateway after roughly five minutes without proxy-visible traffic. The next Flycast request auto-starts it; `pi-bot` prewarms the gateway before Sprite dispatch to move that latency off the model path.
+- A `.github/magpie.yaml` that explicitly sets `gateway.url` overrides the bot default. Remove or update old `http://magpie-gateway.internal:3425` values when switching an existing repository to Flycast.
 - A `machine became reachable in 3.4s` line in `fly logs` is a Fly Machine cold-start measurement, not model latency. pi-bot's own model stream timeout is 120 seconds, so a 3-second cold start does not require a timeout change.
 
 ### Operational Tuning Variables

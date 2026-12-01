@@ -8,10 +8,10 @@ kill_timeout = "30s"
 [env]
 PORT = "8080"
 DATA_DIR = "/data"
-# Direct 6PN to Magpie's gateway port. Flycast routes through Fly Proxy, whose
-# TCP_USER_TIMEOUT (30s) resets long SSE streams when the client briefly stops
-# reading, even with http_options.idle_timeout = 600.
-MAGPIE_GATEWAY_URL = "http://magpie-gateway.internal:3425"
+# Route every gateway call through Fly Proxy so a suspended magpie-gateway
+# auto-starts, and active SSE streams keep it awake. The runner must keep
+# draining the response; Fly Proxy resets a zero-window stream after 30s.
+MAGPIE_GATEWAY_URL = "http://magpie-gateway.flycast"
 SPRITES_GITHUB_GATEWAY_URL = "https://api.sprites.dev/v1/gateway/github"
 BOT_TRIGGER = "/pi"
 BOT_AUTO_PUBLISH = "pr"

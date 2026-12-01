@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { ControlDb } from "../src/server/db.js";
 import type { BotEnv } from "../src/server/env.js";
+import { warmMagpieGateway } from "../src/server/gateway-warm.js";
 import { GitHubAppClient } from "../src/server/github-app.js";
 import {
   MAGPIE_SYNC_BRANCH,
@@ -364,5 +365,122 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
 
     db.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe("magpie gateway warm-up", () => {
+  it("probes /v1/models, cancels response bodies without buffering, and treats HTTP < 500 as ready", async () => {
+    const urls: string[] = [];
+    let bodyCanceled = false;
+    const fetchImpl: typeof fetch = async (input) => {
+      urls.push(String(input));
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("Unauthorized"));
+        },
+        cancel() {
+          bodyCanceled = true;
+        },
+      });
+      return new Response(stream, { status: 401 });
+    };
+
+    const r1 = await warmMagpieGateway("http://magpie-gateway.flycast/v1", {
+      fetchImpl,
+      timeoutMs: 500,
+    });
+    const r2 = await warmMagpieGateway("http://magpie-gateway.flycast", {
+      fetchImpl,
+      timeoutMs: 500,
+    });
+    const r3 = await warmMagpieGateway("https://proxy.example.com/llm/v1/", {
+      fetchImpl,
+      timeoutMs: 500,
+    });
+
+    expect(r1).toMatchObject({ ok: true, attempts: 1, status: 401 });
+    expect(r2).toMatchObject({ ok: true, attempts: 1, status: 401 });
+    expect(r3).toMatchObject({ ok: true, attempts: 1, status: 401 });
+    expect(urls).toEqual([
+      "http://magpie-gateway.flycast/v1/models",
+      "http://magpie-gateway.flycast/v1/models",
+      "https://proxy.example.com/llm/v1/models",
+    ]);
+    expect(bodyCanceled).toBe(true);
+  });
+
+  it("retries proxy startup responses until the gateway responds", async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return calls === 1
+        ? new Response("starting", { status: 503 })
+        : new Response("ok", { status: 200 });
+    };
+
+    const result = await warmMagpieGateway("http://magpie-gateway.flycast", {
+      fetchImpl,
+      retryDelayMs: 1,
+      attemptTimeoutMs: 50,
+      timeoutMs: 1_000,
+    });
+
+    expect(result).toMatchObject({ ok: true, attempts: 2, status: 200 });
+  });
+
+  it("returns a failure after the warm-up deadline", async () => {
+    const fetchImpl: typeof fetch = async () => new Response("starting", { status: 503 });
+
+    const result = await warmMagpieGateway("http://magpie-gateway.flycast", {
+      fetchImpl,
+      retryDelayMs: 5,
+      attemptTimeoutMs: 10,
+      timeoutMs: 80,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.attempts).toBeGreaterThan(0);
+    expect(result.status).toBe(503);
+    expect(result.error).toBe("HTTP 503");
+  });
+
+  it("rejects invalid or non-HTTP gateway URLs without making a request", async () => {
+    let called = false;
+    const fetchImpl: typeof fetch = async () => {
+      called = true;
+      return new Response("ok", { status: 200 });
+    };
+
+    const invalid = await warmMagpieGateway("not a url", { fetchImpl });
+    expect(invalid.ok).toBe(false);
+    expect(invalid.attempts).toBe(0);
+    expect(invalid.error).toContain("invalid gateway URL");
+
+    const ftp = await warmMagpieGateway("ftp://magpie-gateway.flycast", { fetchImpl });
+    expect(ftp.ok).toBe(false);
+    expect(ftp.attempts).toBe(0);
+    expect(ftp.error).toContain("unsupported protocol");
+
+    expect(called).toBe(false);
+  });
+
+  it("stops promptly when the caller AbortSignal aborts during retry sleep", async () => {
+    const controller = new AbortController();
+    const fetchImpl: typeof fetch = async () => {
+      setTimeout(() => controller.abort(), 10);
+      return new Response("starting", { status: 503 });
+    };
+
+    const startedAt = Date.now();
+    const result = await warmMagpieGateway("http://magpie-gateway.flycast", {
+      fetchImpl,
+      retryDelayMs: 5_000,
+      timeoutMs: 10_000,
+      signal: controller.signal,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe("aborted");
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
   });
 });

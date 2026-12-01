@@ -21,11 +21,12 @@ initial_size = "1gb"
 internal_port = 3430
 # Flycast (*.flycast) serves plain HTTP without TLS; ingress-guard redirects public HTTP Web UI requests to HTTPS.
 force_https = false
-auto_stop_machines = "off"
+auto_stop_machines = "suspend"
 auto_start_machines = true
-# Keep the single LLM gateway warm: Sprite agents hold long model streams and a
-# suspend/resume cycle (or a cold start under load) surfaces as ECONNRESET.
-min_machines_running = 1
+# All model traffic goes through Flycast so Fly Proxy sees active connections
+# and keeps the Machine awake while a stream is open. Direct `.internal`
+# traffic bypasses this accounting.
+min_machines_running = 0
 
 # Allow long-context LLM requests over Flycast to wait >60s before first token or between chunks.
 [http_service.http_options]

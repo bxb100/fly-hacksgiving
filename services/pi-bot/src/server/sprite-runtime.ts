@@ -36,6 +36,7 @@ export interface SpriteRuntimeDeps {
   readonly github: GitHubAppClient;
   readonly toolkitInstaller?: (sprite: SpriteInstance, runnerPath: string) => Promise<void>;
   readonly fetchImpl?: typeof fetch;
+  readonly prewarmGateway?: (gatewayUrl: string, signal?: AbortSignal) => Promise<void>;
   readonly logEvent: (event: string, fields: Record<string, unknown>) => void;
 }
 
@@ -129,6 +130,7 @@ export class SpriteRuntime {
     sprite: SpriteInstance,
     gatewayUrl: string,
     gatewayToken: string | undefined,
+    signal?: AbortSignal,
   ): Promise<string> {
     const magpieRoot = "/opt/pi-bot/magpie";
     await sprite.exec(`rm -rf ${magpieRoot} && mkdir -p ${magpieRoot}/skills`).catch(() => undefined);
@@ -141,6 +143,13 @@ export class SpriteRuntime {
         0o644,
       );
       return "";
+    }
+
+    if (this.deps.prewarmGateway) {
+      await this.deps.prewarmGateway(gatewayUrl, signal);
+    }
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("Gateway sync aborted");
     }
 
     const client = new MagpieRemoteClient({
@@ -210,6 +219,7 @@ export class SpriteRuntime {
     readonly gatewayUrl: string;
     readonly gatewayToken: string | undefined;
     readonly runnerHash: string;
+    readonly signal?: AbortSignal;
     readonly onPhase: (job: JobRecord, phase: JobPhase) => void;
   }): Promise<RepoSpriteRecord> {
     const {
@@ -222,6 +232,7 @@ export class SpriteRuntime {
       gatewayUrl,
       gatewayToken,
       runnerHash,
+      signal,
       onPhase,
     } = input;
     const repoFullName = `${owner}/${repo}`;
@@ -255,6 +266,7 @@ export class SpriteRuntime {
         {
           env: { GITHUB_TOKEN: scopedCloneToken.token },
           timeoutMs: 10 * 60_000,
+          ...(signal ? { signal } : {}),
         },
       );
     } finally {
@@ -284,7 +296,10 @@ export class SpriteRuntime {
 
     const rpExec = await sprite.exec(
       'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:$PATH"; node /opt/pi-bot/runner.mjs bootstrap-railpack /var/lib/pi-bot/bootstrap.json /var/lib/pi-bot/bootstrap-out.json',
-      { timeoutMs: 15 * 60_000 },
+      {
+        timeoutMs: 15 * 60_000,
+        ...(signal ? { signal } : {}),
+      },
     );
     if (rpExec.exitCode !== 0) {
       throw new Error(
@@ -292,7 +307,7 @@ export class SpriteRuntime {
       );
     }
 
-    const magpieEtag = await this.syncMagpieLibraryToSprite(sprite, gatewayUrl, gatewayToken);
+    const magpieEtag = await this.syncMagpieLibraryToSprite(sprite, gatewayUrl, gatewayToken, signal);
     const etagShort = magpieEtag.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "none";
     await sprite
       .exec(`${STALE_RUNTIME_FILES_CMD} /var/lib/pi-bot/task.json /var/lib/pi-bot/steer`)
@@ -341,6 +356,7 @@ export class SpriteRuntime {
         gatewayUrl: input.gatewayUrl,
         gatewayToken: input.gatewayToken,
         runnerHash,
+        ...(input.signal ? { signal: input.signal } : {}),
         onPhase: input.onPhase,
       });
 
