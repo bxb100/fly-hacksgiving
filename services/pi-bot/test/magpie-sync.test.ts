@@ -199,6 +199,9 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
       triageApi: undefined,
       triageTimeoutMs: 15_000,
       taskTimeoutSeconds: 30,
+      idleTimeoutSeconds: 30,
+      maxRuntimeSeconds: 0,
+      spriteMaxRunAfterDisconnect: "24h",
       railpackRunBuild: false,
       concurrency: 1,
       jobMaxAttempts: 3,
@@ -206,6 +209,9 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
       queueMaxPerRepo: 10,
       sessionMaxBytes: 64 * 1024 * 1024,
       maxTurns: 200,
+      callbackBaseUrl: undefined,
+      execMode: "sync",
+      reconcileIntervalSeconds: 60,
     };
 
     const db = new ControlDb(tmpDir);

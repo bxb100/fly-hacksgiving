@@ -43,8 +43,25 @@ export interface SteerMessagePayload {
   readonly createdAt: string;
 }
 
+export interface RunnerCallbackConfig {
+  readonly url: string;
+  readonly tokenRefreshUrl?: string;
+  readonly jobId: number;
+  readonly attempt: number;
+}
+
+export interface RunnerRunningState {
+  readonly jobId: number;
+  readonly attempt: number;
+  readonly deliveryId: string;
+  readonly pid: number;
+  readonly startedAt: string;
+  readonly lastProgressAt?: string;
+}
+
 export interface RunnerTaskPayload {
   readonly outputPath: string;
+  readonly runningStatePath?: string;
   readonly sessionPath: string;
   readonly repoDir: string;
   readonly gatewayBaseUrl: string;
@@ -63,6 +80,9 @@ export interface RunnerTaskPayload {
   readonly requestId: string;
   readonly prompt: string;
   readonly timeoutSeconds: number;
+  readonly idleTimeoutSeconds?: number;
+  readonly maxRuntimeSeconds?: number;
+  readonly githubTokenExpiresAt?: string;
   readonly maxTurns?: number;
   readonly autoPublish: AutoPublishMode;
   readonly gateway: ResolvedGatewayConfig;
@@ -71,6 +91,7 @@ export interface RunnerTaskPayload {
   readonly gitIdentity?: GitIdentity;
   readonly steerInboxDir?: string;
   readonly steerPollIntervalMs?: number;
+  readonly callback?: RunnerCallbackConfig;
 }
 
 export interface PublishOutcome {
@@ -89,4 +110,26 @@ export interface RunnerTaskResult {
   readonly published?: PublishOutcome;
   readonly reports?: readonly string[];
   readonly steeredDeliveryIds?: readonly string[];
+  readonly jobId?: number;
+  readonly attempt?: number;
+  readonly deliveryId?: string;
+}
+
+export interface TaskCompleteCallbackPayload {
+  readonly jobId: number;
+  readonly attempt: number;
+  readonly deliveryId: string;
+  readonly exitCode: number;
+}
+
+export interface RefreshGithubTokenRequestPayload {
+  readonly jobId: number;
+  readonly attempt: number;
+  readonly deliveryId: string;
+}
+
+export interface RefreshGithubTokenResponsePayload {
+  readonly ok: true;
+  readonly token: string;
+  readonly expiresAt?: string;
 }

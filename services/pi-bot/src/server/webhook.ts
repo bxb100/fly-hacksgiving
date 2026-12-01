@@ -475,6 +475,127 @@ export function createWebhookServer(deps: {
       return;
     }
 
+    if (method === "POST" && urlPath === "/internal/task-complete") {
+      let rawBody: Buffer;
+      try {
+        rawBody = await readRequestBody(req);
+      } catch {
+        writeJson(res, 413, { error: "Payload too large" });
+        return;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody.toString("utf8"));
+      } catch {
+        writeJson(res, 400, { error: "Invalid JSON payload" });
+        return;
+      }
+
+      const body = parsed as Record<string, unknown> | null;
+      if (
+        !body ||
+        typeof body.jobId !== "number" ||
+        !Number.isInteger(body.jobId) ||
+        typeof body.attempt !== "number" ||
+        !Number.isInteger(body.attempt) ||
+        typeof body.deliveryId !== "string" ||
+        body.deliveryId.length === 0
+      ) {
+        writeJson(res, 400, { error: "Invalid task completion payload" });
+        return;
+      }
+
+      const authHeader = req.headers.authorization;
+      const authStr = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+      const bearerMatch = authStr?.match(/^Bearer\s+(.+)$/i);
+      const bearerToken = bearerMatch?.[1]?.trim();
+
+      const result = await deps.orchestrator.handleTaskCompleteCallback(
+        {
+          jobId: body.jobId,
+          attempt: body.attempt,
+          deliveryId: body.deliveryId,
+          exitCode: typeof body.exitCode === "number" ? body.exitCode : 0,
+        },
+        bearerToken,
+      );
+
+      if (!result.ok) {
+        log(
+          `[pi-bot] task callback rejected: status=${result.statusCode} jobId=${body.jobId} attempt=${body.attempt} reason=${result.error}`,
+        );
+        writeJson(res, result.statusCode, { error: result.error });
+        return;
+      }
+
+      log(
+        `[pi-bot] task callback handled: jobId=${body.jobId} attempt=${body.attempt} status=${result.status} outcome=${result.outcome ?? "unknown"}`,
+      );
+      writeJson(res, 200, result);
+      return;
+    }
+
+    if (method === "POST" && urlPath === "/internal/refresh-github-token") {
+      let rawBody: Buffer;
+      try {
+        rawBody = await readRequestBody(req);
+      } catch {
+        writeJson(res, 413, { error: "Payload too large" });
+        return;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody.toString("utf8"));
+      } catch {
+        writeJson(res, 400, { error: "Invalid JSON payload" });
+        return;
+      }
+
+      const body = parsed as Record<string, unknown> | null;
+      if (
+        !body ||
+        typeof body.jobId !== "number" ||
+        !Number.isInteger(body.jobId) ||
+        typeof body.attempt !== "number" ||
+        !Number.isInteger(body.attempt) ||
+        typeof body.deliveryId !== "string" ||
+        body.deliveryId.length === 0
+      ) {
+        writeJson(res, 400, { error: "Invalid token refresh payload" });
+        return;
+      }
+
+      const authHeader = req.headers.authorization;
+      const authStr = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+      const bearerMatch = authStr?.match(/^Bearer\s+(.+)$/i);
+      const bearerToken = bearerMatch?.[1]?.trim();
+
+      const result = await deps.orchestrator.handleRefreshGithubToken(
+        {
+          jobId: body.jobId,
+          attempt: body.attempt,
+          deliveryId: body.deliveryId,
+        },
+        bearerToken,
+      );
+
+      if (!result.ok) {
+        log(
+          `[pi-bot] token refresh rejected: status=${result.statusCode} jobId=${body.jobId} attempt=${body.attempt} reason=${result.error}`,
+        );
+        writeJson(res, result.statusCode, { error: result.error });
+        return;
+      }
+
+      log(
+        `[pi-bot] token refresh handled: jobId=${body.jobId} attempt=${body.attempt}`,
+      );
+      writeJson(res, 200, result);
+      return;
+    }
+
     if (method === "POST" && urlPath === "/webhook") {
       let rawBody: Buffer;
       try {

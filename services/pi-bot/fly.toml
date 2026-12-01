@@ -8,10 +8,17 @@ kill_timeout = "30s"
 [env]
 PORT = "8080"
 DATA_DIR = "/data"
-MAGPIE_GATEWAY_URL = "http://magpie-gateway.flycast"
+# Direct 6PN to Magpie's gateway port. Flycast routes through Fly Proxy, whose
+# TCP_USER_TIMEOUT (30s) resets long SSE streams when the client briefly stops
+# reading, even with http_options.idle_timeout = 600.
+MAGPIE_GATEWAY_URL = "http://magpie-gateway.internal:3425"
 SPRITES_GITHUB_GATEWAY_URL = "https://api.sprites.dev/v1/gateway/github"
 BOT_TRIGGER = "/pi"
 BOT_AUTO_PUBLISH = "pr"
+# The bash tool allows individual commands to run for 900s. The default 300s
+# idle watchdog interprets a silent long-running test/build as a stall and
+# aborts the run, so keep the production value above the tool timeout.
+BOT_IDLE_TIMEOUT_SECONDS = "1200"
 
 [mounts]
 source = "pi_bot_data"
@@ -32,10 +39,9 @@ method = "GET"
 timeout = "5s"
 path = "/healthz"
 
-# Control plane only: the agent runs inside Sprites, not here. 512MB covers the
-# Node runtime, SQLite and per-job session buffers; go to 256MB only from
-# measured RSS (see price.md), not from the default.
+# Control plane only: the agent runs inside Sprites, not here. 1GB gives
+# comfortable headroom for the Node runtime, SQLite, triage, and session buffers.
 [[vm]]
 cpu_kind = "shared"
 cpus = 1
-memory = "512mb"
+memory = "1gb"

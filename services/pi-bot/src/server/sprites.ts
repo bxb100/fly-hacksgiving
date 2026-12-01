@@ -40,6 +40,20 @@ export interface SpriteExecOutput {
   readonly stderr: string;
 }
 
+export interface SpriteDetachedSessionOptions {
+  readonly cwd?: string;
+  readonly env?: Record<string, string>;
+  readonly maxRunAfterDisconnect?: string;
+  readonly startTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface SpriteSessionInfo {
+  readonly id: string;
+  readonly command: string;
+  readonly isActive: boolean;
+}
+
 export interface SpriteCheckpointInfo {
   readonly id: string;
   readonly createTime: Date;
@@ -51,6 +65,13 @@ export interface SpriteInstance {
   readonly name: string;
   exec(command: string, options?: SpriteExecOptions): Promise<SpriteExecOutput>;
   execFile(file: string, args: readonly string[], options?: SpriteExecOptions): Promise<SpriteExecOutput>;
+  startDetachedSession?(
+    file: string,
+    args: readonly string[],
+    options?: SpriteDetachedSessionOptions,
+  ): Promise<{ readonly sessionId: string }>;
+  listSessions?(): Promise<readonly SpriteSessionInfo[]>;
+  killSession?(sessionId: string, signal?: string, timeout?: string): Promise<void>;
   writeFile(remotePath: string, data: string | Buffer, mode?: number): Promise<void>;
   readFile(remotePath: string): Promise<Buffer | null>;
   mkdir(remotePath: string): Promise<void>;
@@ -207,6 +228,234 @@ export class FlySpriteInstance implements SpriteInstance {
     options?: SpriteExecOptions,
   ): Promise<SpriteExecOutput> {
     return await this.runExecFile(file, args, options);
+  }
+
+  async listSessions(): Promise<readonly SpriteSessionInfo[]> {
+    const sessions = await withTimeout(
+      this.sprite.listSessions(),
+      this.fsTimeoutMs,
+      `Sprite listSessions (${this.name})`,
+    );
+    return sessions.map((s) => ({
+      id: String(s.id),
+      command: s.command,
+      isActive: Boolean(s.isActive),
+    }));
+  }
+
+  async killSession(
+    sessionId: string,
+    signal = "SIGTERM",
+    timeout = "10s",
+  ): Promise<void> {
+    let stream: Awaited<ReturnType<Sprite["killSession"]>> | undefined;
+    try {
+      stream = await withTimeout(
+        this.sprite.killSession(sessionId, signal, timeout),
+        this.fsTimeoutMs,
+        `Sprite killSession (${this.name}, ${sessionId})`,
+      );
+      await withTimeout(
+        (async () => {
+          for await (const _evt of stream) {
+            // Drain kill progress until the stream completes.
+          }
+        })(),
+        this.fsTimeoutMs,
+        `Sprite killSession stream (${this.name}, ${sessionId})`,
+        () => stream?.close(),
+      );
+    } catch (error) {
+      if (isNotFoundError(error)) {
+        return;
+      }
+      throw scrubExecError(error);
+    } finally {
+      stream?.close();
+    }
+  }
+
+  async startDetachedSession(
+    file: string,
+    args: readonly string[],
+    options?: SpriteDetachedSessionOptions,
+  ): Promise<{ readonly sessionId: string }> {
+    if (options?.signal?.aborted) {
+      throw scrubExecError(new Error("Detached session start aborted"));
+    }
+
+    const beforeIds = new Set(
+      (await this.listSessions().catch(() => [])).map((s) => String(s.id)),
+    );
+    const startTimeoutMs = options?.startTimeoutMs ?? 30_000;
+
+    const cmd = this.sprite.createSession(file, [...args], {
+      ...(options?.cwd ? { cwd: options.cwd } : {}),
+      ...(options?.env ? { env: options.env } : {}),
+      ...(options?.maxRunAfterDisconnect
+        ? { maxRunAfterDisconnect: options.maxRunAfterDisconnect }
+        : {}),
+    });
+
+    let capturedSessionId: string | undefined;
+    let exitedCode: number | undefined;
+    let resolveSessionInfoWait: (() => void) | undefined;
+    let postSpawnError: unknown;
+
+    const normalizeSessionId = (raw: unknown): string | undefined => {
+      if (typeof raw === "string" && raw.trim().length > 0) {
+        return raw.trim();
+      }
+      if (typeof raw === "number" && Number.isFinite(raw)) {
+        return String(raw);
+      }
+      return undefined;
+    };
+
+    const onMessage = (msg: unknown): void => {
+      if (!msg || typeof msg !== "object") return;
+      const obj = msg as { type?: unknown; session_id?: unknown; id?: unknown };
+      const sid =
+        normalizeSessionId(obj.session_id) ??
+        (obj.type === "session_info" ? normalizeSessionId(obj.id) : undefined);
+      if (sid) {
+        capturedSessionId = sid;
+        resolveSessionInfoWait?.();
+      }
+    };
+    const onLateError = (err: unknown): void => {
+      postSpawnError = err;
+      resolveSessionInfoWait?.();
+    };
+    cmd.on("message", onMessage);
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let timer: NodeJS.Timeout | undefined;
+
+        const cleanup = (): void => {
+          if (timer !== undefined) clearTimeout(timer);
+          options?.signal?.removeEventListener("abort", onAbort);
+          cmd.off("spawn", onSpawn);
+          cmd.off("error", onError);
+          cmd.off("exit", onEarlyExit);
+        };
+
+        const finishResolve = (): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          cmd.on("error", onLateError);
+          resolve();
+        };
+
+        const finishReject = (err: unknown): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(scrubExecError(err));
+        };
+
+        const onSpawn = (): void => {
+          finishResolve();
+        };
+
+        const onError = (err: unknown): void => {
+          finishReject(err);
+        };
+
+        const onEarlyExit = (code: number): void => {
+          exitedCode = code;
+          if (code !== 0) {
+            finishReject(new Error(`Detached session exited immediately with code ${code}`));
+            return;
+          }
+          finishResolve();
+        };
+
+        const onAbort = (): void => {
+          finishReject(new Error("Detached session start aborted"));
+        };
+
+        timer = setTimeout(() => {
+          finishReject(
+            new Error(`Sprite startDetachedSession timed out after ${startTimeoutMs}ms`),
+          );
+        }, startTimeoutMs);
+        timer.unref?.();
+
+        options?.signal?.addEventListener("abort", onAbort, { once: true });
+        cmd.on("spawn", onSpawn);
+        cmd.on("error", onError);
+        cmd.on("exit", onEarlyExit);
+      });
+
+      if (!capturedSessionId && exitedCode === undefined) {
+        await new Promise<void>((resolve) => {
+          let waitTimer: NodeJS.Timeout | undefined;
+          const finish = (): void => {
+            if (waitTimer !== undefined) clearTimeout(waitTimer);
+            resolveSessionInfoWait = undefined;
+            cmd.off("exit", onExitWhileWaiting);
+            resolve();
+          };
+          const onExitWhileWaiting = (code: number): void => {
+            exitedCode = code;
+            finish();
+          };
+          resolveSessionInfoWait = finish;
+          cmd.on("exit", onExitWhileWaiting);
+          waitTimer = setTimeout(finish, 1_500);
+          waitTimer.unref?.();
+        });
+      }
+
+      if (!capturedSessionId) {
+        const findNewSession = async (): Promise<string | undefined> => {
+          const sessions = await this.listSessions().catch(() => []);
+          const candidates = sessions.filter((s) => !beforeIds.has(String(s.id)));
+          const matching = candidates.filter(
+            (s) =>
+              s.command.includes("runner.mjs") ||
+              s.command.includes(file),
+          );
+          const picked =
+            matching.find((s) => s.isActive) ??
+            matching[0] ??
+            candidates.find((s) => s.isActive) ??
+            candidates[0];
+          return picked ? String(picked.id) : undefined;
+        };
+
+        capturedSessionId = await findNewSession();
+        if (!capturedSessionId && exitedCode === undefined) {
+          await sleep(300);
+          capturedSessionId = await findNewSession();
+        }
+      }
+
+      if (!capturedSessionId) {
+        if (exitedCode === 0) {
+          return { sessionId: `completed-${Date.now()}` };
+        }
+        if (postSpawnError) {
+          throw scrubExecError(postSpawnError);
+        }
+        throw new Error(
+          exitedCode !== undefined
+            ? `Detached session exited immediately with code ${exitedCode}`
+            : `Unable to resolve detached session ID on Sprite ${this.name}`,
+        );
+      }
+
+      return { sessionId: capturedSessionId };
+    } finally {
+      cmd.off("message", onMessage);
+      cmd.off("error", onLateError);
+      // Close only the WebSocket connection; never call `cmd.kill()`, which would terminate the remote session.
+      cmd.close();
+    }
   }
 
   async listCheckpoints(): Promise<readonly SpriteCheckpointInfo[]> {

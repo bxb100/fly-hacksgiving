@@ -38,7 +38,7 @@ Machine prices are the `iad` base multiplied by the published region markup (`si
 | Static egress IP | $0.005/hour, about $3.60/month |
 | Egress, Asia Pacific | $0.04/GB |
 | Private cross-region, Asia Pacific | $0.015/GB |
-| Same-region private traffic (6ON / Flycast) | free |
+| Same-region private traffic (6PN / Flycast) | free |
 
 Shared IPv4 and IPv6 addresses, including a private Flycast address, are not a paid line item.
 

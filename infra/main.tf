@@ -52,9 +52,8 @@ resource "fly_volume" "pi_bot_data" {
   region  = var.pi_bot_region
   size_gb = var.pi_bot_volume_size_gb
 
-  # Placement hint for the guest in services/pi-bot/fly.toml, which is 512MB.
-  # The hint stays at 1GB so the volume lands on a host that can also host the
-  # old 1GB shape if the Machine is scaled back up; it does not affect billing.
+  # Match the guest in services/pi-bot/fly.toml ([[vm]]: shared / 1 cpu / 1GB)
+  # so Fly places the volume on a host with capacity for that Machine shape.
   compute {
     cpu_kind  = "shared"
     cpus      = 1

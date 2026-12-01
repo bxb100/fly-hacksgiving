@@ -5,8 +5,8 @@ Deploy [Magpie](https://usemagpie.ai) (`ghcr.io/yetone/magpie:latest`) as a sing
 ## Architecture
 
 - **Single container (`Dockerfile` + `entrypoint.sh` + `ingress-guard`)**: Extends `ghcr.io/yetone/magpie:latest` with a minimal Go reverse-proxy guard (`cmd/ingress-guard/`) and volume ownership setup (`65532:65532` for `nonroot`). `ingress-guard` listens on `[::]:3430`, proxies Web UI traffic to `magpie web --addr 127.0.0.1:3431`, and enforces `MAGPIE_API_ALLOW_CIDRS` (`fdaa::/16,127.0.0.0/8,::1/128`) on `/v1/*`, `/v1beta/*`, and `/mcp/*` using `Fly-Client-IP`, routing allowed API traffic to `magpie`'s `:3425` gateway.
-- **Public Web UI (`3430`) + Private-only API (`3425` / Flycast)**: Browser Web UI remains publicly accessible via `https://magpie-gateway.fly.dev/?k=<MAGPIE_WEB_KEY>`, while gateway API calls from the public internet receive `403 Forbidden` and private Flycast (`http://magpie-gateway.flycast`) or 6ON (`http://magpie-gateway.internal:3425` with `MAGPIE_ALLOW_IPS="fdaa::/16"`) callers authenticate with Magpie gateway keys (`sk-magpie-key-...`).
-- **Auto-suspend & auto-start**: `[http_service]` uses `auto_stop_machines = "suspend"`, `auto_start_machines = true`, and `min_machines_running = 0`, allowing Fly Proxy to snapshot/suspend idle Machines and resume them automatically on incoming HTTP/API requests.
+- **Public Web UI (`3430`) + Private-only API (`3425` / Flycast)**: Browser Web UI remains publicly accessible via `https://magpie-gateway.fly.dev/?k=<MAGPIE_WEB_KEY>`, while gateway API calls from the public internet receive `403 Forbidden` and private Flycast (`http://magpie-gateway.flycast`) or 6PN (`http://magpie-gateway.internal:3425` with `MAGPIE_ALLOW_IPS="fdaa::/16"`) callers authenticate with Magpie gateway keys (`sk-magpie-key-...`).
+- **Auto-suspend & auto-start**: `[http_service]` uses `auto_stop_machines = "suspend"`, `auto_start_machines = true`, and `min_machines_running = 0` by default, allowing Fly Proxy to snapshot/suspend idle Machines and resume them automatically on incoming HTTP/API requests. Production deployments that serve long model streams should set `min_machines_running = 1` and have clients connect over direct 6PN (`http://magpie-gateway.internal:3425`); Fly Proxy's `TCP_USER_TIMEOUT` is 30 seconds and is not configurable through `http_options.idle_timeout`.
 - **Persistent storage**: Fly Volume `magpie_data` is mounted at `/config`, preserving `/config/magpie` (settings, providers, gateway keys, routing groups), `/config/home`, `/config/cache`, `/config/data`, and `/config/state`.
 
 ## First Deployment
@@ -64,14 +64,14 @@ mise run gateway-key
 # fly ssh console -C "magpie gateway-key add remote"
 ```
 
-Configure private Flycast / 6ON clients (such as `pi-bot` and Fly Sprites on the same org network) with the generated `sk-magpie-key-...` token:
+Configure private Flycast / 6PN clients (such as `pi-bot` and Fly Sprites on the same org network) with the generated `sk-magpie-key-...` token:
 
 - **OpenAI-compatible clients**: `http://magpie-gateway.flycast/v1` (or `http://magpie-gateway.internal:3425/v1` while running)
 - **Anthropic / Gemini clients**: `http://magpie-gateway.flycast` (or `http://magpie-gateway.internal:3425` while running)
 
-### Fly 6ON Private Network
+### Fly 6PN Private Network
 
-- **With auto-start via Flycast (Recommended for 6ON)**: Allocate a private Flycast IPv6 address so sibling Fly apps wake a suspended/stopped Machine through Fly Proxy:
+- **With auto-start via Flycast (Recommended for 6PN)**: Allocate a private Flycast IPv6 address so sibling Fly apps wake a suspended/stopped Machine through Fly Proxy:
     ```sh
     cd services/magpie
     mise run flycast
@@ -80,10 +80,10 @@ Configure private Flycast / 6ON clients (such as `pi-bot` and Fly Sprites on the
     ```
     Then connect from other Fly apps in the same organization via `http://magpie-gateway.flycast` (or `/v1`).
     - To restrict access strictly to Fly 6PN/Flycast (zero public internet exposure), release all public IPs shown by `fly ips list` using `fly ips release <ip>`.
-- **Direct 6ON while running**: `http://magpie-gateway.internal:3425` or `http://magpie-gateway.internal:3430` (note: direct `.internal` traffic bypasses Fly Proxy and will not wake a suspended/stopped Machine).
+- **Direct 6PN while running**: `http://magpie-gateway.internal:3425` or `http://magpie-gateway.internal:3430` (note: direct `.internal` traffic bypasses Fly Proxy and will not wake a suspended/stopped Machine).
 
 ## Operational Notes
 
 - **`"suspend"` vs `"stop"`**: `fly.toml` defaults to `auto_stop_machines = "suspend"` for sub-second Firecracker memory snapshot resume (supported because `memory = "1gb"` is `<= 2 GB` and no swap is configured). Switch to `"stop"` if you prefer a full shutdown draining in-flight streams via `SIGTERM` (`MAGPIE_DRAIN=20s` within `kill_timeout=30s`).
-- **Do NOT enable "Share on local network" in Web UI**: Enabling **Settings -> Network and sharing -> Share on local network** makes Magpie's `listenAddr()` rewrite unspecified `::` hosts to IPv4-only `0.0.0.0:3425`, breaking direct IPv6 6ON connections on `:3425`. Container deployments already require gateway keys for all external callers regardless of that setting.
+- **Do NOT enable "Share on local network" in Web UI**: Enabling **Settings -> Network and sharing -> Share on local network** makes Magpie's `listenAddr()` rewrite unspecified `::` hosts to IPv4-only `0.0.0.0:3425`, breaking direct IPv6 6PN connections on `:3425`. Container deployments already require gateway keys for all external callers regardless of that setting.
 - **`MAGPIE_ALLOW_IPS` behind Fly Proxy**: Magpie inspects the direct TCP peer IP (never `X-Forwarded-For`), so behind Fly Proxy it sees Fly's proxy IP rather than the end-user IP.

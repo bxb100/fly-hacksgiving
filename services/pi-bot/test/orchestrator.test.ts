@@ -21,9 +21,11 @@ import { JobOrchestrator } from "../src/server/orchestrator.js";
 import type {
   SpriteBackend,
   SpriteCheckpointInfo,
+  SpriteDetachedSessionOptions,
   SpriteExecOptions,
   SpriteExecOutput,
   SpriteInstance,
+  SpriteSessionInfo,
 } from "../src/server/sprites.js";
 import {
   createWebhookServer,
@@ -146,6 +148,19 @@ class FakeSprite implements SpriteInstance {
       ...(options?.env ? { env: options.env } : {}),
     });
 
+    if (command.startsWith("rm ")) {
+      for (const token of command.split(/\s+/)) {
+        if (!token.startsWith("/var/lib/pi-bot/")) continue;
+        this.files.delete(token);
+        for (const existingKey of [...this.files.keys()]) {
+          if (existingKey.startsWith(`${token}/`)) {
+            this.files.delete(existingKey);
+          }
+        }
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+
     if (command.includes("materialize")) {
       const matRaw = this.files.get("/var/lib/pi-bot/materialize.json")?.toString("utf8");
       if (matRaw) {
@@ -229,7 +244,7 @@ class FakeGitHubAppClient extends GitHubAppClient {
   ): Promise<ScopedInstallationToken> {
     const token = `ghs_scoped_${this.mintedScopedTokens.length + 1}`;
     this.mintedScopedTokens.push({ token, options });
-    return { token };
+    return { token, expiresAt: new Date(Date.now() + 3_600_000).toISOString() };
   }
 
   override async revokeInstallationToken(token: string): Promise<void> {
@@ -358,6 +373,9 @@ function makeEnv(tmpDir: string, runnerPath: string, pem: string, overrides: Par
     triageApi: undefined,
     triageTimeoutMs: 15_000,
     taskTimeoutSeconds: 30,
+    idleTimeoutSeconds: 30,
+    maxRuntimeSeconds: 0,
+    spriteMaxRunAfterDisconnect: "24h",
     railpackRunBuild: false,
     concurrency: 2,
     jobMaxAttempts: 3,
@@ -365,6 +383,9 @@ function makeEnv(tmpDir: string, runnerPath: string, pem: string, overrides: Par
     queueMaxPerRepo: 10,
     sessionMaxBytes: 64 * 1024 * 1024,
     maxTurns: 200,
+    callbackBaseUrl: undefined,
+    execMode: "sync",
+    reconcileIntervalSeconds: 60,
     ...overrides,
   };
 }
@@ -1587,6 +1608,796 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     expect(db.listThreadMessages("acme/app", 30, ["steered"]).map((m) => m.deliveryId)).toEqual([
       "steer-hit",
     ]);
+
+    await orchestrator.stop();
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("dispatches async detached Sprite sessions, survives pi-bot restarts, handles callback wakeup + idempotency + cross-restart steer, and reconciles missed/crashed sessions", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-async-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+
+    class AsyncFakeSprite extends FakeSprite {
+      readonly detachedStarts: Array<{
+        sessionId: string;
+        task: RunnerTaskPayload;
+        callbackToken: string | undefined;
+        maxRunAfterDisconnect: string | undefined;
+      }> = [];
+      readonly sessions = new Map<string, SpriteSessionInfo>();
+      readonly alivePids = new Set<number>();
+      readonly killedSessionIds: string[] = [];
+      readonly killedPids: number[] = [];
+      private sessionSeq = 58;
+
+      async exec(command: string, options?: SpriteExecOptions): Promise<SpriteExecOutput> {
+        const killZeroMatch = command.match(/^kill\s+-0\s+(\d+)$/);
+        if (killZeroMatch) {
+          const pid = Number.parseInt(killZeroMatch[1]!, 10);
+          return { exitCode: this.alivePids.has(pid) ? 0 : 1, stdout: "", stderr: "" };
+        }
+        const killTermMatch = command.match(/^kill\s+-TERM\s+(\d+)$/);
+        if (killTermMatch) {
+          const pid = Number.parseInt(killTermMatch[1]!, 10);
+          this.killedPids.push(pid);
+          this.alivePids.delete(pid);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return await super.exec(command, options);
+      }
+
+      async startDetachedSession(
+        _file: string,
+        _args: readonly string[],
+        options?: SpriteDetachedSessionOptions,
+      ): Promise<{ readonly sessionId: string }> {
+        this.sessionSeq += 1;
+        const sessionId = String(this.sessionSeq);
+        const taskRaw = this.files.get("/var/lib/pi-bot/task.json")?.toString("utf8");
+        const task = JSON.parse(taskRaw ?? "{}") as RunnerTaskPayload;
+        this.seenPayloads.push(task);
+        this.detachedStarts.push({
+          sessionId,
+          task,
+          callbackToken: options?.env?.PI_BOT_CALLBACK_TOKEN,
+          maxRunAfterDisconnect: options?.maxRunAfterDisconnect,
+        });
+        // Simulate real Fly Sprites behavior where a detached session can appear with isActive: false
+        // while the runner process is alive with running.json + kill -0 <pid>.
+        this.sessions.set(sessionId, {
+          id: sessionId,
+          command: "bash -c ... node /opt/pi-bot/runner.mjs run-task",
+          isActive: false,
+        });
+        const pid = 10_000 + this.sessionSeq;
+        this.alivePids.add(pid);
+        if (task.callback && task.runningStatePath) {
+          this.files.set(
+            task.runningStatePath,
+            Buffer.from(
+              JSON.stringify({
+                jobId: task.callback.jobId,
+                attempt: task.callback.attempt,
+                deliveryId: task.deliveryId,
+                pid,
+                startedAt: new Date().toISOString(),
+              }),
+              "utf8",
+            ),
+          );
+        }
+        return { sessionId };
+      }
+
+      async listSessions(): Promise<readonly SpriteSessionInfo[]> {
+        return [...this.sessions.values()];
+      }
+
+      async killSession(sessionId: string): Promise<void> {
+        this.killedSessionIds.push(sessionId);
+        const existing = this.sessions.get(sessionId);
+        if (existing) {
+          this.sessions.set(sessionId, { ...existing, isActive: false });
+        }
+      }
+    }
+
+    const sprite = new AsyncFakeSprite("pi-acme-app");
+    // Seed a legacy stale output.json in the Sprite before bootstrap/dispatch to verify it is purged and ignored.
+    await sprite.writeFile(
+      "/var/lib/pi-bot/output.json",
+      JSON.stringify({ success: true, response: "STALE LEGACY RESPONSE" }),
+    );
+    await sprite.writeFile("/var/lib/pi-bot/session.sqlite-wal", "stale-wal");
+    await sprite.writeFile("/var/lib/pi-bot/session.sqlite-shm", "stale-shm");
+    const orchLogs: string[] = [];
+    const sprites: SpriteBackend = {
+      async ensureSprite() {
+        return { sprite, created: false };
+      },
+    };
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    github.fileContents.set(
+      `main:${MAGPIE_CONFIG_PATH}`,
+      [
+        "model: claude-sonnet-4-6",
+        "reply:",
+        "  debounce_ms: 0",
+        "  in_flight_mode: steer",
+        "  steer_rules:",
+        "    max_steers_per_turn: 2",
+      ].join("\n"),
+    );
+
+    const buildEnv = (callbackBaseUrl: string) =>
+      makeEnv(tmpDir, runnerPath, pem, {
+        execMode: "async",
+        callbackBaseUrl,
+        taskTimeoutSeconds: 600,
+        idleTimeoutSeconds: 600,
+        jobLeaseSeconds: 900,
+      });
+
+    // 1. Start instance A, enqueue two jobs on the same repo (job1 + job2)
+    let dbA = new ControlDb(tmpDir, { maxAttempts: 3 });
+    let orchA = new JobOrchestrator({
+      env: buildEnv("http://127.0.0.1:8080"),
+      db: dbA,
+      github,
+      sprites,
+      fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      toolkitInstaller: async () => {},
+      log: (m) => orchLogs.push(m),
+    });
+
+    const req1 = await orchA.handleExplicitRequest({
+      kind: "mention",
+      deliveryId: "async-del-1",
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 50,
+      isPullRequest: false,
+      title: "Async issue 1",
+      issueBody: "First",
+      actor: "alice",
+      userPrompt: "Do async work 1",
+      viaTrigger: true,
+      triggerItemType: "issue_comment",
+      triggerCommentId: 500,
+      eyesReactionId: 901,
+    });
+    const req2 = await orchA.handleExplicitRequest({
+      kind: "mention",
+      deliveryId: "async-del-2",
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 51,
+      isPullRequest: false,
+      title: "Async issue 2",
+      issueBody: "Second",
+      actor: "alice",
+      userPrompt: "Do async work 2",
+      viaTrigger: true,
+      triggerItemType: "issue_comment",
+      triggerCommentId: 501,
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(sprite.detachedStarts).toHaveLength(1);
+    const start1 = sprite.detachedStarts[0]!;
+    expect(start1.task.callback).toEqual({
+      url: "http://127.0.0.1:8080/internal/task-complete",
+      tokenRefreshUrl: "http://127.0.0.1:8080/internal/refresh-github-token",
+      jobId: req1.jobId,
+      attempt: 1,
+    });
+    expect(start1.task.timeoutSeconds).toBe(600);
+    expect(start1.task.idleTimeoutSeconds).toBe(600);
+    expect(start1.task.maxRuntimeSeconds).toBe(0);
+    expect(start1.task.githubTokenExpiresAt).toBeTruthy();
+    expect(start1.callbackToken).toMatch(/^[0-9a-f]{64}$/);
+    expect(start1.maxRunAfterDisconnect).toBe(buildEnv("http://127.0.0.1:8080").spriteMaxRunAfterDisconnect);
+    expect(sprite.files.has("/var/lib/pi-bot/session.sqlite-wal")).toBe(false);
+    expect(sprite.files.has("/var/lib/pi-bot/session.sqlite-shm")).toBe(false);
+
+    const job1BeforeStop = dbA.getJob(req1.jobId!);
+    expect(job1BeforeStop?.status).toBe("running");
+    expect(job1BeforeStop?.phase).toBe("dispatched");
+    expect(job1BeforeStop?.remoteSessionId).toBe(start1.sessionId);
+
+    // 2. Simulate Fly Machine autostop: stop orchA and close DB
+    await orchA.stop();
+    dbA.close();
+
+    // 3. Simulate Fly Machine cold wake on new instance B
+    const dbB = new ControlDb(tmpDir, { maxAttempts: 3 });
+    const job1AfterRestart = dbB.getJob(req1.jobId!);
+    expect(job1AfterRestart?.status).toBe("running");
+    expect(job1AfterRestart?.phase).toBe("dispatched");
+    expect(job1AfterRestart?.remoteSessionId).toBe(start1.sessionId);
+
+    const orchB = new JobOrchestrator({
+      env: buildEnv("http://127.0.0.1:8080"),
+      db: dbB,
+      github,
+      sprites,
+      fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      toolkitInstaller: async () => {},
+      log: (m) => orchLogs.push(m),
+    });
+    const webhookServerB = createWebhookServer({
+      env: buildEnv("http://127.0.0.1:8080"),
+      db: dbB,
+      github,
+      orchestrator: orchB,
+      log: () => {},
+    });
+    await new Promise<void>((resolve) => webhookServerB.listen(0, "127.0.0.1", resolve));
+    const addr = webhookServerB.address() as { port: number };
+    const baseUrlB = `http://127.0.0.1:${addr.port}`;
+
+    // Calling kick() on startup must NOT schedule job2 while job1 is remotely dispatched!
+    orchB.kick();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(sprite.detachedStarts).toHaveLength(1);
+    expect(dbB.getJob(req2.jobId!)?.status).toBe("queued");
+    // Stale legacy output.json must have been deleted on dispatch, and even if restored from a dirty checkpoint
+    // with missing identity fields, reconcileDispatchedJobs() must NOT treat it as job1's result while job1 is alive!
+    expect(sprite.files.has("/var/lib/pi-bot/output.json")).toBe(false);
+    await sprite.writeFile(
+      "/var/lib/pi-bot/output.json",
+      JSON.stringify({ success: true, response: "STALE LEGACY RESPONSE" }),
+    );
+    await orchB.reconcileDispatchedJobs();
+    expect(dbB.getJob(req1.jobId!)?.status).toBe("running");
+    expect(dbB.getJob(req1.jobId!)?.phase).toBe("dispatched");
+    expect(github.comments).toHaveLength(0);
+    sprite.files.delete("/var/lib/pi-bot/output.json");
+
+    // 3b. On-demand GitHub token refresh across a control-plane restart.
+    const refreshUrl = `${baseUrlB}/internal/refresh-github-token`;
+    const badRefresh = await fetch(refreshUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer wrong-token",
+      },
+      body: JSON.stringify({
+        jobId: req1.jobId,
+        attempt: 1,
+        deliveryId: "async-del-1",
+      }),
+    });
+    expect(badRefresh.status).toBe(401);
+
+    const leaseBeforeRefresh = dbB.getJob(req1.jobId!)!.leaseExpiresAt!;
+    await new Promise((r) => setTimeout(r, 5));
+    const okRefresh = await fetch(refreshUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${start1.callbackToken}`,
+      },
+      body: JSON.stringify({
+        jobId: req1.jobId,
+        attempt: 1,
+        deliveryId: "async-del-1",
+      }),
+    });
+    expect(okRefresh.status).toBe(200);
+    const refreshed = (await okRefresh.json()) as { ok: boolean; token: string; expiresAt?: string };
+    expect(refreshed.ok).toBe(true);
+    expect(refreshed.token).toMatch(/^ghs_scoped_\d+$/);
+    expect(refreshed.expiresAt).toBeTruthy();
+    expect(github.mintedScopedTokens.at(-1)?.options.permissions.contents).toBe("write");
+    const leaseAfterRefresh = dbB.getJob(req1.jobId!)!.leaseExpiresAt!;
+    expect(Date.parse(leaseAfterRefresh)).toBeGreaterThan(Date.parse(leaseBeforeRefresh));
+
+    // Rapid repeat refresh within the cooldown window must be rate-limited (429).
+    const throttledRefresh = await fetch(refreshUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${start1.callbackToken}`,
+      },
+      body: JSON.stringify({
+        jobId: req1.jobId,
+        attempt: 1,
+        deliveryId: "async-del-1",
+      }),
+    });
+    expect(throttledRefresh.status).toBe(429);
+
+    // 4. Cross-restart in-flight steer while job1 is running on the Sprite
+    const steerBody = JSON.stringify({
+      action: "created",
+      installation: { id: 1 },
+      repository: { name: "app", full_name: "acme/app", owner: { login: "acme" } },
+      issue: { number: 50, title: "Async issue 1", body: "First", user: { login: "alice" } },
+      comment: {
+        id: 502,
+        body: "/pi also check unit tests",
+        user: { login: "alice" },
+        author_association: "OWNER",
+      },
+    });
+    const steerSig = `sha256=${createHmac("sha256", buildEnv(baseUrlB).githubWebhookSecret).update(steerBody).digest("hex")}`;
+    const steerResp = await fetch(`${baseUrlB}/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-GitHub-Event": "issue_comment",
+        "X-GitHub-Delivery": "async-steer-1",
+        "X-Hub-Signature-256": steerSig,
+      },
+      body: steerBody,
+    });
+    expect(steerResp.status).toBe(202);
+    const steerJson = (await steerResp.json()) as { steered?: boolean; jobId?: number };
+    expect(steerJson.steered).toBe(true);
+    expect(steerJson.jobId).toBe(req1.jobId);
+    expect(sprite.files.has("/var/lib/pi-bot/steer/0001-async-steer-1.json")).toBe(true);
+
+    // 5. Simulate Sprite completion: unauthorized callback -> 401; valid callback -> 200 + advances job2
+    const sessUpdated = await createOrUpdateSqliteBuf(undefined, "async-turn-1", 3);
+    await sprite.writeFile("/var/lib/pi-bot/session.sqlite", sessUpdated.buf);
+    await sprite.writeFile(
+      "/var/lib/pi-bot/output.json",
+      JSON.stringify({
+        success: true,
+        response: "Completed remotely across pi-bot restart",
+        jobId: req1.jobId,
+        attempt: 1,
+        deliveryId: "async-del-1",
+        steeredDeliveryIds: ["async-steer-1"],
+      }),
+    );
+    sprite.sessions.set(start1.sessionId, {
+      ...sprite.sessions.get(start1.sessionId)!,
+      isActive: false,
+    });
+
+    const threadDb1 = dbB.threadDbPath("acme", "app", 50);
+    await fs.writeFile(`${threadDb1}-wal`, "stale-wal");
+    await fs.writeFile(`${threadDb1}-shm`, "stale-shm");
+
+    const badCb = await fetch(`${baseUrlB}/internal/task-complete`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer wrong-token",
+      },
+      body: JSON.stringify({
+        jobId: req1.jobId,
+        attempt: 1,
+        deliveryId: "async-del-1",
+        exitCode: 0,
+      }),
+    });
+    expect(badCb.status).toBe(401);
+
+    const okCb = await fetch(`${baseUrlB}/internal/task-complete`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${start1.callbackToken}`,
+      },
+      body: JSON.stringify({
+        jobId: req1.jobId,
+        attempt: 1,
+        deliveryId: "async-del-1",
+        exitCode: 0,
+      }),
+    });
+    expect(okCb.status).toBe(200);
+    expect(await okCb.json()).toEqual({ ok: true, status: "finalized", outcome: "done" });
+    await expect(fs.stat(`${threadDb1}-wal`)).rejects.toThrow();
+    await expect(fs.stat(`${threadDb1}-shm`)).rejects.toThrow();
+
+    // Duplicate callback retry must be idempotent without posting a second GitHub comment
+    const dupCb = await fetch(`${baseUrlB}/internal/task-complete`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${start1.callbackToken}`,
+      },
+      body: JSON.stringify({
+        jobId: req1.jobId,
+        attempt: 1,
+        deliveryId: "async-del-1",
+        exitCode: 0,
+      }),
+    });
+    expect(dupCb.status).toBe(200);
+    expect(await dupCb.json()).toEqual({ ok: true, status: "already_finalized", outcome: "done" });
+
+    expect(github.revokedTokens).toContain(refreshed.token);
+    const lateRefresh = await fetch(refreshUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${start1.callbackToken}`,
+      },
+      body: JSON.stringify({
+        jobId: req1.jobId,
+        attempt: 1,
+        deliveryId: "async-del-1",
+      }),
+    });
+    expect(lateRefresh.status).toBe(409);
+
+    expect(github.comments).toEqual([
+      { issueNumber: 50, body: "Completed remotely across pi-bot restart" },
+    ]);
+    expect(github.deletedReactions).toContainEqual({
+      target: { kind: "issue_comment", commentId: 500 },
+      reactionId: 901,
+    });
+    expect(github.reactions.some((r) => r.reaction === "rocket")).toBe(true);
+    expect(dbB.getJob(req1.jobId!)?.status).toBe("done");
+    expect(dbB.getThread("acme/app", 50)?.sessionRevision).toBe(3);
+
+    // Queued job2 should now have been automatically dispatched!
+    await new Promise((r) => setTimeout(r, 100));
+    expect(sprite.detachedStarts).toHaveLength(2);
+    const start2 = sprite.detachedStarts[1]!;
+    expect(dbB.getJob(req2.jobId!)?.phase).toBe("dispatched");
+
+    // 6. Test reconciler: missed callback when session/process exited with matching output.json
+    const sess2 = await createOrUpdateSqliteBuf(undefined, "async-turn-2", 4);
+    await sprite.writeFile("/var/lib/pi-bot/session.sqlite", sess2.buf);
+    await sprite.writeFile(
+      "/var/lib/pi-bot/output.json",
+      JSON.stringify({
+        success: true,
+        response: "Reconciled missed callback",
+        jobId: req2.jobId,
+        attempt: 1,
+        deliveryId: "async-del-2",
+      }),
+    );
+    sprite.alivePids.clear();
+    sprite.files.delete("/var/lib/pi-bot/running.json");
+    sprite.sessions.set(start2.sessionId, {
+      ...sprite.sessions.get(start2.sessionId)!,
+      isActive: false,
+    });
+
+    await orchB.reconcileDispatchedJobs();
+    expect(dbB.getJob(req2.jobId!)?.status).toBe("done");
+    expect(github.comments.some((c) => c.issueNumber === 51 && c.body === "Reconciled missed callback")).toBe(
+      true,
+    );
+
+    // 7. Test reconciler: fresh progress renews an expired lease; stale progress is killed and retried.
+    const req3 = await orchB.handleExplicitRequest({
+      kind: "mention",
+      deliveryId: "async-del-3",
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 52,
+      isPullRequest: false,
+      title: "Runaway issue",
+      issueBody: "Third",
+      actor: "alice",
+      userPrompt: "Timeout me",
+      viaTrigger: true,
+      triggerItemType: "issue_comment",
+      triggerCommentId: 503,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(sprite.detachedStarts).toHaveLength(3);
+    const start3 = sprite.detachedStarts[2]!;
+    // Force lease expiration in SQLite while remote process is still alive
+    dbB.db
+      .prepare("UPDATE jobs SET lease_expires_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 60_000).toISOString(), req3.jobId!);
+
+    await orchB.reconcileDispatchedJobs();
+    expect(sprite.killedSessionIds).not.toContain(start3.sessionId);
+    const renewedJob = dbB.getJob(req3.jobId!)!;
+    expect(Date.parse(renewedJob.leaseExpiresAt!)).toBeGreaterThan(Date.now());
+
+    // Now make the runner heartbeat stale beyond the idle timeout + reconciliation grace
+    // while the Sprites session still reports isActive: true, verifying both killSession and kill -TERM <pid>.
+    sprite.sessions.set(start3.sessionId, {
+      ...sprite.sessions.get(start3.sessionId)!,
+      isActive: true,
+    });
+    const staleProgressAt = new Date(
+      Date.now() - (buildEnv(baseUrlB).idleTimeoutSeconds + 180 + 60) * 1000,
+    ).toISOString();
+    await sprite.writeFile(
+      "/var/lib/pi-bot/running.json",
+      JSON.stringify({
+        jobId: req3.jobId,
+        attempt: 1,
+        deliveryId: "async-del-3",
+        pid: 10_000 + Number(start3.sessionId),
+        startedAt: staleProgressAt,
+        lastProgressAt: staleProgressAt,
+      }),
+    );
+    dbB.db
+      .prepare("UPDATE jobs SET lease_expires_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 60_000).toISOString(), req3.jobId!);
+
+    await orchB.reconcileDispatchedJobs();
+    expect(sprite.killedSessionIds).toContain(start3.sessionId);
+    expect(sprite.killedPids).toContain(10_000 + Number(start3.sessionId));
+    // It should have been retried (attempt 2 dispatched)
+    await new Promise((r) => setTimeout(r, 80));
+    expect(dbB.getJob(req3.jobId!)?.attempt).toBe(2);
+
+    // 8. Test reconciler: dead PID past startup grace window without matching output.json -> logs redacted runner.log tail & requeues
+    const req3Job2 = dbB.getJob(req3.jobId!)!;
+    dbB.updateJobDispatchMeta(req3.jobId!, {
+      ...req3Job2.dispatchMeta!,
+      startedAtMs: Date.now() - 40_000,
+    });
+    sprite.alivePids.clear();
+    sprite.files.delete("/var/lib/pi-bot/running.json");
+    await sprite.writeFile(
+      "/var/lib/pi-bot/runner.log",
+      "Fatal crash Bearer sk-magpie-key-leakcheck exit",
+    );
+    await orchB.reconcileDispatchedJobs();
+    const crashReconcileLog = orchLogs.find((l) => l.includes("session_exited_without_output"));
+    expect(crashReconcileLog).toBeDefined();
+    expect(crashReconcileLog).toContain("[REDACTED]");
+    expect(crashReconcileLog).not.toContain("leakcheck");
+    await new Promise((r) => setTimeout(r, 80));
+    expect(dbB.getJob(req3.jobId!)?.attempt).toBe(3);
+
+    await orchB.stop();
+    await new Promise<void>((resolve) => webhookServerB.close(() => resolve()));
+    dbB.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("prefers defaultBranch reply policy over stale non-fork PR branch magpie.yaml while preserving PR model", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-orch-default-reply-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('stub runner');\n", "utf8");
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+
+    class SteerAsyncSprite extends FakeSprite {
+      private sessionSeq = 0;
+
+      async exec(command: string, options?: SpriteExecOptions): Promise<SpriteExecOutput> {
+        if (/^kill\s+-0\s+\d+$/.test(command)) {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return await super.exec(command, options);
+      }
+
+      async startDetachedSession(): Promise<{ readonly sessionId: string }> {
+        this.sessionSeq += 1;
+        const sessionId = String(this.sessionSeq);
+        const taskRaw = this.files.get("/var/lib/pi-bot/task.json")?.toString("utf8");
+        const task = JSON.parse(taskRaw ?? "{}") as RunnerTaskPayload;
+        this.seenPayloads.push(task);
+        if (task.callback && task.runningStatePath) {
+          this.files.set(
+            task.runningStatePath,
+            Buffer.from(
+              JSON.stringify({
+                jobId: task.callback.jobId,
+                attempt: task.callback.attempt,
+                deliveryId: task.deliveryId,
+                pid: 20_000 + this.sessionSeq,
+                startedAt: new Date().toISOString(),
+              }),
+              "utf8",
+            ),
+          );
+        }
+        return { sessionId };
+      }
+
+      async listSessions(): Promise<readonly SpriteSessionInfo[]> {
+        return [{ id: "1", command: "node /opt/pi-bot/runner.mjs", isActive: true }];
+      }
+    }
+
+    const sprite = new SteerAsyncSprite("pi-acme-app");
+    const sprites: SpriteBackend = {
+      async ensureSprite() {
+        return { sprite, created: false };
+      },
+    };
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    github.prMetadata = {
+      number: 13,
+      title: "Feature PR",
+      body: "Work on PR",
+      baseRef: "main",
+      baseSha: "base-sha-1",
+      headRef: "pi-bot/issue-12",
+      headSha: "head-sha-13",
+      isFork: false,
+    };
+    github.fileContents.set(
+      `main:${MAGPIE_CONFIG_PATH}`,
+      [
+        "model: main-model",
+        "reply:",
+        "  debounce_ms: 0",
+        "  in_flight_mode: steer",
+        "  steer_rules:",
+        "    explicit_trigger_only: false",
+        "    max_steers_per_turn: 3",
+      ].join("\n"),
+    );
+    github.fileContents.set(
+      `pi-bot/issue-12:${MAGPIE_CONFIG_PATH}`,
+      [
+        "model: custom-pr-model",
+        "reply:",
+        "  in_flight_mode: rerun",
+      ].join("\n"),
+    );
+
+    const env = makeEnv(tmpDir, runnerPath, pem, {
+      execMode: "async",
+      callbackBaseUrl: "http://127.0.0.1:8080",
+      inFlightMode: "rerun",
+    });
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites,
+      fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      toolkitInstaller: async () => {},
+      log: () => {},
+    });
+
+    const first = await orchestrator.handleExplicitRequest({
+      kind: "mention",
+      deliveryId: "pr-reply-del-1",
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 13,
+      isPullRequest: true,
+      title: "Feature PR",
+      issueBody: "Work on PR",
+      actor: "alice",
+      userPrompt: "Start stage 1",
+      viaTrigger: true,
+      triggerItemType: "issue_comment",
+      triggerCommentId: 700,
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(sprite.seenPayloads).toHaveLength(1);
+    expect(sprite.seenPayloads[0]?.gateway.modelId).toBe("custom-pr-model");
+    expect(sprite.seenPayloads[0]?.steerInboxDir).toBe("/var/lib/pi-bot/steer");
+    expect(db.getJob(first.jobId!)?.dispatchMeta?.inFlightMode).toBe("steer");
+
+    const followup = await orchestrator.handleExplicitRequest({
+      kind: "mention",
+      deliveryId: "pr-reply-del-2",
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 13,
+      isPullRequest: true,
+      title: "Feature PR",
+      issueBody: "Work on PR",
+      actor: "alice",
+      userPrompt: "Follow up without /pi",
+      viaTrigger: false,
+      triggerItemType: "issue_comment",
+      triggerCommentId: 701,
+    });
+
+    expect(followup).toEqual({
+      enqueued: true,
+      merged: false,
+      steered: true,
+      jobId: first.jobId,
+    });
+
+    await orchestrator.stop();
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("mints read-only scoped tokens for refresh requests on read-only dispatched jobs", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-refresh-readonly-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const env = makeEnv(tmpDir, runnerPath, pem, {
+      execMode: "async",
+      callbackBaseUrl: "http://127.0.0.1:8080",
+    });
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    const sprite = new FakeSprite("pi-acme-app");
+    const sprites: SpriteBackend = {
+      async ensureSprite() {
+        return { sprite, created: false };
+      },
+    };
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites,
+      fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      toolkitInstaller: async () => {},
+      log: () => {},
+    });
+
+    const queued = db.upsertOrMergeMentionJob(
+      {
+        kind: "mention",
+        deliveryId: "readonly-refresh-del-1",
+        installationId: 1,
+        owner: "acme",
+        repo: "app",
+        repoFullName: "acme/app",
+        issueNumber: 77,
+        isPullRequest: true,
+        title: "Fork PR",
+        issueBody: "Read only",
+        actor: "alice",
+        userPrompt: "Inspect only",
+        viaTrigger: true,
+        triggerItemType: "issue_comment",
+        triggerCommentId: 900,
+      },
+      { debounceMs: 0 },
+    );
+    const claimed = db.claimNextJob(env.jobLeaseSeconds);
+    expect(claimed?.id).toBe(queued.id);
+    const callbackToken = "callback-readonly-token";
+    db.markJobDispatched(claimed!.id, {
+      remoteSessionId: "session-readonly-1",
+      callbackTokenHash: createHash("sha256").update(callbackToken).digest("hex"),
+      dispatchMeta: {
+        spriteName: sprite.name,
+        allowedPublishBranch: null,
+        inFlightMode: "rerun",
+        debounceMs: 0,
+        actors: ["alice"],
+        steersInjected: 0,
+        startedAtMs: Date.now(),
+        isReadOnlyTask: true,
+      },
+      leaseSeconds: 900,
+    });
+
+    const refreshed = await orchestrator.handleRefreshGithubToken(
+      {
+        jobId: claimed!.id,
+        attempt: claimed!.attempt,
+        deliveryId: "readonly-refresh-del-1",
+      },
+      callbackToken,
+    );
+    expect(refreshed.ok).toBe(true);
+    expect(github.mintedScopedTokens.at(-1)?.options.permissions.contents).toBe("read");
+    expect(github.mintedScopedTokens.at(-1)?.options.permissions.pull_requests).toBe("read");
 
     await orchestrator.stop();
     db.close();

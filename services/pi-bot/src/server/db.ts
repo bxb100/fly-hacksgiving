@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import type { InFlightMode, MagpieSteerRules } from "../shared/magpie-config.js";
+
 export interface RepoSpriteRecord {
   readonly repoFullName: string;
   readonly spriteName: string;
@@ -37,12 +39,29 @@ export type JobPhase =
   | "queued"
   | "bootstrap"
   | "sync"
+  | "dispatched"
   | "running"
   | "publishing"
   | "interrupted"
   | "superseded"
   | "done"
   | "failed";
+
+export interface JobDispatchMeta {
+  readonly spriteName: string;
+  readonly allowedPublishBranch: string | null;
+  readonly eyesReactionId?: number;
+  readonly inFlightMode: InFlightMode;
+  readonly steerRules?: MagpieSteerRules;
+  readonly steerDir?: string;
+  readonly debounceMs: number;
+  readonly actors: string[];
+  readonly steersInjected: number;
+  readonly startedAtMs: number;
+  readonly isReadOnlyTask?: boolean;
+  readonly tokenRefreshCount?: number;
+  readonly lastTokenRefreshAtMs?: number;
+}
 
 export interface MentionJobPayload {
   readonly kind: "mention";
@@ -134,6 +153,9 @@ export interface JobRecord {
   readonly publishedSha: string | null;
   readonly publishedUrl: string | null;
   readonly durationMs: number | null;
+  readonly remoteSessionId: string | null;
+  readonly callbackTokenHash: string | null;
+  readonly dispatchMeta: JobDispatchMeta | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -229,6 +251,9 @@ export class ControlDb {
         published_sha TEXT,
         published_url TEXT,
         duration_ms INTEGER,
+        remote_session_id TEXT,
+        callback_token_hash TEXT,
+        dispatch_meta_json TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -290,14 +315,19 @@ export class ControlDb {
     this.ensureColumn("jobs", "published_sha", "TEXT");
     this.ensureColumn("jobs", "published_url", "TEXT");
     this.ensureColumn("jobs", "duration_ms", "INTEGER");
+    this.ensureColumn("jobs", "remote_session_id", "TEXT");
+    this.ensureColumn("jobs", "callback_token_hash", "TEXT");
+    this.ensureColumn("jobs", "dispatch_meta_json", "TEXT");
 
     const now = new Date().toISOString();
+    // Only recover jobs that were running synchronously in-process (`phase != 'dispatched'`).
+    // Remotely dispatched Sprite sessions outlive control-plane restarts and are finalized via callback/reconciler.
     this.db
       .prepare(
         `UPDATE thread_messages
          SET status = 'consumed', updated_at = ?
          WHERE status = 'in_flight'
-           AND job_id IN (SELECT id FROM jobs WHERE status = 'running' AND attempt >= ?)`,
+           AND job_id IN (SELECT id FROM jobs WHERE status = 'running' AND phase != 'dispatched' AND attempt >= ?)`,
       )
       .run(now, this.maxAttempts);
 
@@ -308,7 +338,7 @@ export class ControlDb {
              job_id = NULL,
              updated_at = ?
          WHERE status = 'in_flight'
-           AND job_id IN (SELECT id FROM jobs WHERE status = 'running' AND attempt < ?)`,
+           AND job_id IN (SELECT id FROM jobs WHERE status = 'running' AND phase != 'dispatched' AND attempt < ?)`,
       )
       .run(now, this.maxAttempts);
 
@@ -317,7 +347,7 @@ export class ControlDb {
         `UPDATE jobs
          SET status = 'failed', phase = 'failed', lease_expires_at = NULL,
              error = 'crash_loop: exceeded max attempts', updated_at = ?
-         WHERE status = 'running' AND attempt >= ?`,
+         WHERE status = 'running' AND phase != 'dispatched' AND attempt >= ?`,
       )
       .run(now, this.maxAttempts);
 
@@ -325,7 +355,7 @@ export class ControlDb {
       .prepare(
         `UPDATE jobs
          SET status = 'queued', phase = 'interrupted', lease_expires_at = NULL, updated_at = ?
-         WHERE status = 'running' AND attempt < ?`,
+         WHERE status = 'running' AND phase != 'dispatched' AND attempt < ?`,
       )
       .run(now, this.maxAttempts);
   }
@@ -995,7 +1025,8 @@ export class ControlDb {
       .prepare(
         `SELECT id, delivery_id, repo_full_name, status, phase, attempt, run_after,
                 lease_expires_at, heartbeat_at, payload_json, error, published_sha,
-                published_url, duration_ms, created_at, updated_at
+                published_url, duration_ms, remote_session_id, callback_token_hash,
+                dispatch_meta_json, created_at, updated_at
          FROM jobs
          WHERE repo_full_name = ? AND issue_number = ? AND status = 'queued'
          ORDER BY id DESC
@@ -1014,7 +1045,8 @@ export class ControlDb {
       .prepare(
         `SELECT id, delivery_id, repo_full_name, status, phase, attempt, run_after,
                 lease_expires_at, heartbeat_at, payload_json, error, published_sha,
-                published_url, duration_ms, created_at, updated_at
+                published_url, duration_ms, remote_session_id, callback_token_hash,
+                dispatch_meta_json, created_at, updated_at
          FROM jobs
          WHERE repo_full_name = ? AND issue_number = ? AND status = 'running'
          ORDER BY id DESC
@@ -1202,9 +1234,20 @@ export class ControlDb {
     published_sha: string | null;
     published_url: string | null;
     duration_ms: number | null;
+    remote_session_id: string | null;
+    callback_token_hash: string | null;
+    dispatch_meta_json: string | null;
     created_at: string;
     updated_at: string;
   }): JobRecord {
+    let dispatchMeta: JobDispatchMeta | null = null;
+    if (row.dispatch_meta_json) {
+      try {
+        dispatchMeta = JSON.parse(row.dispatch_meta_json) as JobDispatchMeta;
+      } catch {
+        dispatchMeta = null;
+      }
+    }
     return {
       id: row.id,
       deliveryId: row.delivery_id,
@@ -1220,6 +1263,9 @@ export class ControlDb {
       publishedSha: row.published_sha,
       publishedUrl: row.published_url,
       durationMs: row.duration_ms,
+      remoteSessionId: row.remote_session_id,
+      callbackTokenHash: row.callback_token_hash,
+      dispatchMeta,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -1239,7 +1285,8 @@ export class ControlDb {
            WHERE status = 'in_flight'
              AND job_id IN (
                SELECT id FROM jobs
-               WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? AND attempt >= ?
+               WHERE status = 'running' AND phase != 'dispatched'
+                 AND lease_expires_at IS NOT NULL AND lease_expires_at < ? AND attempt >= ?
              )`,
         )
         .run(now, now, this.maxAttempts);
@@ -1249,7 +1296,8 @@ export class ControlDb {
           `UPDATE jobs
            SET status = 'failed', phase = 'failed', lease_expires_at = NULL,
                error = 'crash_loop: lease expired after max attempts', updated_at = ?
-           WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? AND attempt >= ?`,
+           WHERE status = 'running' AND phase != 'dispatched'
+             AND lease_expires_at IS NOT NULL AND lease_expires_at < ? AND attempt >= ?`,
         )
         .run(now, now, this.maxAttempts);
 
@@ -1257,18 +1305,26 @@ export class ControlDb {
         .prepare(
           `SELECT id, delivery_id, repo_full_name, status, phase, attempt, run_after,
                   lease_expires_at, heartbeat_at, payload_json, error, published_sha,
-                  published_url, duration_ms, created_at, updated_at
+                  published_url, duration_ms, remote_session_id, callback_token_hash,
+                  dispatch_meta_json, created_at, updated_at
            FROM jobs j
            WHERE (
              (j.status = 'queued' AND (j.run_after IS NULL OR j.run_after <= ?))
-             OR (j.status = 'running' AND j.lease_expires_at IS NOT NULL AND j.lease_expires_at < ? AND j.attempt < ?)
+             OR (
+               j.status = 'running' AND j.phase != 'dispatched'
+               AND j.lease_expires_at IS NOT NULL AND j.lease_expires_at < ? AND j.attempt < ?
+             )
            )
            AND NOT EXISTS (
              SELECT 1 FROM jobs r
              WHERE r.repo_full_name = j.repo_full_name
                AND r.id != j.id
                AND r.status = 'running'
-               AND (r.lease_expires_at IS NULL OR r.lease_expires_at >= ?)
+               AND (
+                 r.phase = 'dispatched'
+                 OR r.lease_expires_at IS NULL
+                 OR r.lease_expires_at >= ?
+               )
            )
            ORDER BY j.id ASC
            LIMIT 1`,
@@ -1342,6 +1398,106 @@ export class ControlDb {
       .run(phase, new Date().toISOString(), jobId);
   }
 
+  markJobDispatched(
+    jobId: number,
+    input: {
+      readonly remoteSessionId: string;
+      readonly callbackTokenHash: string;
+      readonly dispatchMeta: JobDispatchMeta;
+      readonly leaseSeconds: number;
+    },
+  ): void {
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    const leaseExpiresAt = new Date(nowDate.getTime() + input.leaseSeconds * 1000).toISOString();
+    this.db
+      .prepare(
+        `UPDATE jobs
+         SET phase = 'dispatched',
+             remote_session_id = ?,
+             callback_token_hash = ?,
+             dispatch_meta_json = ?,
+             lease_expires_at = ?,
+             heartbeat_at = ?,
+             updated_at = ?
+         WHERE id = ? AND status = 'running'`,
+      )
+      .run(
+        input.remoteSessionId,
+        input.callbackTokenHash,
+        JSON.stringify(input.dispatchMeta),
+        leaseExpiresAt,
+        now,
+        now,
+        jobId,
+      );
+  }
+
+  updateJobDispatchMeta(jobId: number, dispatchMeta: JobDispatchMeta): void {
+    this.db
+      .prepare(
+        `UPDATE jobs
+         SET dispatch_meta_json = ?, updated_at = ?
+         WHERE id = ? AND status = 'running' AND phase = 'dispatched'`,
+      )
+      .run(JSON.stringify(dispatchMeta), new Date().toISOString(), jobId);
+  }
+
+  setJobRemoteSessionId(jobId: number, remoteSessionId: string): void {
+    this.db
+      .prepare(
+        `UPDATE jobs
+         SET remote_session_id = ?, updated_at = ?
+         WHERE id = ? AND status = 'running' AND phase = 'dispatched'`,
+      )
+      .run(remoteSessionId, new Date().toISOString(), jobId);
+  }
+
+  listDispatchedJobs(): JobRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, delivery_id, repo_full_name, status, phase, attempt, run_after,
+                lease_expires_at, heartbeat_at, payload_json, error, published_sha,
+                published_url, duration_ms, remote_session_id, callback_token_hash,
+                dispatch_meta_json, created_at, updated_at
+         FROM jobs
+         WHERE status = 'running' AND phase = 'dispatched'
+         ORDER BY id ASC`,
+      )
+      .all() as Array<Parameters<ControlDb["mapJobRow"]>[0]>;
+    return rows.map((r) => this.mapJobRow(r));
+  }
+
+  listClaimedThreadMessagesForJob(jobId: number): {
+    requests: ThreadMessageRecord[];
+    candidates: ThreadMessageRecord[];
+  } {
+    const rows = this.db
+      .prepare(
+        `SELECT id, delivery_id, repo_full_name, issue_number, installation_id, owner, repo,
+                is_pull_request, title, issue_body, actor, actor_id, user_prompt, raw_body,
+                level, via_trigger, trigger_item_type, trigger_comment_id, eyes_reaction_id,
+                review_comment_path, review_comment_line, review_comment_diff_hunk,
+                status, job_id, created_at, updated_at
+         FROM thread_messages
+         WHERE job_id = ? AND status = 'in_flight'
+         ORDER BY id ASC`,
+      )
+      .all(jobId) as Array<Parameters<ControlDb["mapThreadMessageRow"]>[0]>;
+
+    const requests: ThreadMessageRecord[] = [];
+    const candidates: ThreadMessageRecord[] = [];
+    for (const row of rows) {
+      const mapped = this.mapThreadMessageRow(row);
+      if (mapped.level === "candidate") {
+        candidates.push(mapped);
+      } else {
+        requests.push(mapped);
+      }
+    }
+    return { requests, candidates };
+  }
+
   markJobInterrupted(jobId: number): void {
     const row = this.db
       .prepare("SELECT attempt FROM jobs WHERE id = ?")
@@ -1362,7 +1518,8 @@ export class ControlDb {
       this.db
         .prepare(
           `UPDATE jobs
-           SET status = 'queued', phase = 'interrupted', lease_expires_at = NULL, updated_at = ?
+           SET status = 'queued', phase = 'interrupted', lease_expires_at = NULL,
+               remote_session_id = NULL, dispatch_meta_json = NULL, updated_at = ?
            WHERE id = ? AND status = 'running'`,
         )
         .run(now, jobId);
@@ -1378,6 +1535,7 @@ export class ControlDb {
         .prepare(
           `UPDATE jobs
            SET status = 'failed', phase = 'failed', lease_expires_at = NULL,
+               remote_session_id = NULL, dispatch_meta_json = NULL,
                error = 'crash_loop: interrupted after max attempts', updated_at = ?
            WHERE id = ? AND status = 'running'`,
         )
@@ -1393,6 +1551,7 @@ export class ControlDb {
       .prepare(
         `UPDATE jobs
          SET status = 'done', phase = 'done', lease_expires_at = NULL, error = NULL,
+             remote_session_id = NULL, dispatch_meta_json = NULL,
              published_sha = COALESCE(?, published_sha),
              published_url = COALESCE(?, published_url),
              duration_ms = COALESCE(?, duration_ms),
@@ -1413,6 +1572,7 @@ export class ControlDb {
       .prepare(
         `UPDATE jobs
          SET status = 'failed', phase = 'failed', lease_expires_at = NULL,
+             remote_session_id = NULL, dispatch_meta_json = NULL,
              error = ?, duration_ms = COALESCE(?, duration_ms), updated_at = ?
          WHERE id = ?`,
       )
@@ -1424,7 +1584,8 @@ export class ControlDb {
       .prepare(
         `SELECT id, delivery_id, repo_full_name, status, phase, attempt, run_after,
                 lease_expires_at, heartbeat_at, payload_json, error, published_sha,
-                published_url, duration_ms, created_at, updated_at
+                published_url, duration_ms, remote_session_id, callback_token_hash,
+                dispatch_meta_json, created_at, updated_at
          FROM jobs WHERE id = ?`,
       )
       .get(jobId) as Parameters<ControlDb["mapJobRow"]>[0] | undefined;

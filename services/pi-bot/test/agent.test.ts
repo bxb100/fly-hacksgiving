@@ -8,8 +8,17 @@ import { promisify } from "node:util";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { executeAgentTask } from "../src/runner/agent.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, Harness, LiveDoc } from "@earendil-works/pi-durable";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { createCodingTools } from "@earendil-works/pi-durable/tools";
+
+import { executeAgentTask, GithubTokenManager } from "../src/runner/agent.js";
+import { requestGithubTokenRefresh, runTaskCommand } from "../src/runner/cli.js";
 import { cloneBaseRepo } from "../src/runner/git-workspace.js";
+import { createMagpieProvider } from "../src/runner/provider.js";
 
 const execFile = promisify(execFileCb);
 
@@ -24,6 +33,34 @@ function sendSse(res: http.ServerResponse, chunks: unknown[]): void {
   }
   res.write("data: [DONE]\n\n");
   res.end();
+}
+
+async function createRepoFixture(prefix: string): Promise<{
+  tmpDir: string;
+  remoteRepo: string;
+  repoDir: string;
+  railpackOutDir: string;
+  sessionPath: string;
+  headSha: string;
+}> {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const remoteRepo = path.join(tmpDir, "remote.git");
+  const repoDir = path.join(tmpDir, "repo");
+  const railpackOutDir = path.join(tmpDir, "railpack");
+  const sessionPath = path.join(tmpDir, "session.sqlite");
+  await fs.mkdir(railpackOutDir, { recursive: true });
+  await fs.writeFile(path.join(railpackOutDir, "env.json"), "{}", "utf8");
+  await execFile("git", ["init", "--bare", "--initial-branch=main", remoteRepo]);
+  await execFile("git", ["clone", remoteRepo, repoDir]);
+  await execFile("git", ["checkout", "-B", "main"], { cwd: repoDir });
+  await execFile("git", ["config", "user.name", "Test"], { cwd: repoDir });
+  await execFile("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+  await fs.writeFile(path.join(repoDir, "README.md"), "# Test\n", "utf8");
+  await execFile("git", ["add", "."], { cwd: repoDir });
+  await execFile("git", ["-c", "commit.gpgsign=false", "commit", "-m", "init"], { cwd: repoDir });
+  await execFile("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
+  const headSha = (await execFile("git", ["rev-parse", "HEAD"], { cwd: repoDir })).stdout.trim();
+  return { tmpDir, remoteRepo, repoDir, railpackOutDir, sessionPath, headSha };
 }
 
 describe("pi-durable agent runner with magpie-gateway", () => {
@@ -98,6 +135,186 @@ describe("pi-durable agent runner with magpie-gateway", () => {
           messages: Array<{ role: string; content?: unknown }>;
         };
         seenRequests.push(body);
+
+        if (body.model === "retry-fail-model") {
+          sendSse(res, [
+            {
+              error: {
+                message: "Upstream ECONNRESET simulated failure",
+                type: "server_error",
+              },
+            },
+          ]);
+          return;
+        }
+
+        if (body.model === "stall-hang-model") {
+          // Keep open briefly so the run remains in-flight when closed.
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(": waiting\n\n");
+          const keepOpen = setTimeout(() => {
+            if (!res.writableEnded) res.end();
+          }, 10_000);
+          keepOpen.unref();
+          res.on("close", () => clearTimeout(keepOpen));
+          return;
+        }
+
+        if (body.model === "steady-progress-model") {
+          const toolCount = body.messages.filter((m) => m.role === "tool").length;
+          if (toolCount < 6) {
+            sendSse(res, [
+              {
+                id: `chatcmpl-steady-${toolCount}`,
+                object: "chat.completion.chunk",
+                created: 1700000000,
+                model: body.model,
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      role: "assistant",
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: `call_steady_${toolCount}`,
+                          type: "function",
+                          function: {
+                            name: "bash",
+                            arguments: JSON.stringify({
+                              command: `sleep 0.4; printf 'progress-${toolCount}'`,
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: null,
+                  },
+                ],
+              },
+              {
+                id: `chatcmpl-steady-${toolCount}`,
+                object: "chat.completion.chunk",
+                created: 1700000000,
+                model: body.model,
+                choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+                usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+              },
+            ]);
+            return;
+          }
+          sendSse(res, [
+            {
+              id: "chatcmpl-steady-final",
+              object: "chat.completion.chunk",
+              created: 1700000001,
+              model: body.model,
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: "assistant", content: "Steady progress completed." },
+                  finish_reason: null,
+                },
+              ],
+            },
+            {
+              id: "chatcmpl-steady-final",
+              object: "chat.completion.chunk",
+              created: 1700000001,
+              model: body.model,
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+              usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+            },
+          ]);
+          return;
+        }
+
+        if (body.model === "token-refresh-model") {
+          const toolCount = body.messages.filter((m) => m.role === "tool").length;
+          let toolName = "bash";
+          let toolArgs: Record<string, unknown> = {};
+          if (toolCount === 0) {
+            toolArgs = { command: 'printf "TOKEN=%s|%s" "$GITHUB_TOKEN" "$GH_TOKEN"' };
+          } else if (toolCount === 1) {
+            toolArgs = { command: 'printf "changed" > agent-change.txt' };
+          } else if (toolCount === 2) {
+            toolName = "github_publish_changes";
+            toolArgs = {
+              branchName: "pi-bot/issue-1",
+              commitMessage: "test token refresh publish",
+              createPr: false,
+            };
+          } else {
+            const toolText = body.messages
+              .filter((m) => m.role === "tool")
+              .map((m) => JSON.stringify(m.content))
+              .join("|");
+            sendSse(res, [
+              {
+                id: "chatcmpl-token-final",
+                object: "chat.completion.chunk",
+                created: 1700000001,
+                model: body.model,
+                choices: [
+                  {
+                    index: 0,
+                  delta: {
+                    role: "assistant",
+                    content: `Token refresh publish complete. ${toolText}`,
+                  },
+                    finish_reason: null,
+                  },
+                ],
+              },
+              {
+                id: "chatcmpl-token-final",
+                object: "chat.completion.chunk",
+                created: 1700000001,
+                model: body.model,
+                choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+                usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+              },
+            ]);
+            return;
+          }
+          sendSse(res, [
+            {
+              id: `chatcmpl-token-${toolCount}`,
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: body.model,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: `call_token_${toolCount}`,
+                        type: "function",
+                        function: {
+                          name: toolName,
+                          arguments: JSON.stringify(toolArgs),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            },
+            {
+              id: `chatcmpl-token-${toolCount}`,
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: body.model,
+              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+              usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+            },
+          ]);
+          return;
+        }
 
         const lastMsg = body.messages[body.messages.length - 1];
         const hasToolResult = lastMsg?.role === "tool";
@@ -531,5 +748,578 @@ describe("pi-durable agent runner with magpie-gateway", () => {
     ).toBe(true);
 
     await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("runTaskCommand scrubs callback token, enriches output.json, self-revokes GITHUB_TOKEN, and retries completion callback", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-runner-cli-"));
+    const payloadPath = path.join(tmpDir, "task.json");
+    const outputPath = path.join(tmpDir, "output.json");
+
+    const payload: RunnerTaskPayload = {
+      outputPath,
+      sessionPath: path.join(tmpDir, "session.sqlite"),
+      repoDir: tmpDir,
+      gatewayBaseUrl: "http://127.0.0.1:0",
+      owner: "acme",
+      repo: "app",
+      baseSha: "1111111",
+      targetSha: "1111111",
+      targetBranch: "main",
+      defaultBranch: "main",
+      allowedPublishBranch: "pi-bot/issue-1",
+      deliveryId: "del-cli-cb-1",
+      issueNumber: 1,
+      isPullRequest: false,
+      isForkPr: false,
+      requestId: "req-cli-cb-1",
+      prompt: "Say ok",
+      timeoutSeconds: 30,
+      autoPublish: "pr",
+      gateway: {
+        baseUrl: "http://magpie-gateway.flycast",
+        api: "anthropic-messages",
+        model: "claude-sonnet-4-6",
+      },
+      callback: {
+        url: "http://127.0.0.1:9999/internal/task-complete",
+        jobId: 42,
+        attempt: 2,
+      },
+    };
+    await fs.writeFile(payloadPath, JSON.stringify(payload), "utf8");
+
+    const prevGatewayKey = process.env.MAGPIE_GATEWAY_KEY;
+    const prevGithubToken = process.env.GITHUB_TOKEN;
+    const prevCallbackToken = process.env.PI_BOT_CALLBACK_TOKEN;
+    process.env.MAGPIE_GATEWAY_KEY = "sk-magpie-key-cli";
+    process.env.GITHUB_TOKEN = "ghs_ephemeral_runner_token";
+    process.env.PI_BOT_CALLBACK_TOKEN = "cb-one-time-secret";
+
+    let tokenVisibleDuringExecute: string | undefined = "sentinel";
+    let revokeCount = 0;
+    let callbackAttempts = 0;
+    let receivedAuth = "";
+    let receivedBody: unknown;
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "https://api.github.com/installation/token" && init?.method === "DELETE") {
+        revokeCount += 1;
+        return new Response(null, { status: 204 });
+      }
+      if (url === "http://127.0.0.1:9999/internal/task-complete") {
+        callbackAttempts += 1;
+        receivedAuth = new Headers(init?.headers).get("authorization") ?? "";
+        receivedBody = JSON.parse(String(init?.body ?? "{}"));
+        if (callbackAttempts === 1) {
+          return new Response("cold booting", { status: 503 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const runningStatePath = path.join(tmpDir, "running.json");
+    let runningStateDuringExec: Record<string, unknown> | undefined;
+
+    try {
+      const exitCode = await runTaskCommand(payloadPath, {
+        fetchImpl: fakeFetch,
+        callbackRetryOptions: { maxAttempts: 3, baseDelayMs: 5, maxDelayMs: 10 },
+        executeTask: async () => {
+          tokenVisibleDuringExecute = process.env.PI_BOT_CALLBACK_TOKEN;
+          runningStateDuringExec = JSON.parse(
+            await fs.readFile(runningStatePath, "utf8"),
+          ) as Record<string, unknown>;
+          return {
+            success: true,
+            response: "Done from detached runner",
+          };
+        },
+      });
+
+      expect(exitCode).toBe(0);
+      expect(runningStateDuringExec).toMatchObject({
+        jobId: 42,
+        attempt: 2,
+        deliveryId: "del-cli-cb-1",
+        pid: process.pid,
+      });
+      await expect(fs.stat(runningStatePath)).rejects.toThrow();
+      expect(tokenVisibleDuringExecute).toBeUndefined();
+      expect(revokeCount).toBe(1);
+      expect(callbackAttempts).toBe(2);
+      expect(receivedAuth).toBe("Bearer cb-one-time-secret");
+      expect(receivedBody).toEqual({
+        jobId: 42,
+        attempt: 2,
+        deliveryId: "del-cli-cb-1",
+        exitCode: 0,
+      });
+
+      const writtenOutput = JSON.parse(await fs.readFile(outputPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      expect(writtenOutput.success).toBe(true);
+      expect(writtenOutput.jobId).toBe(42);
+      expect(writtenOutput.attempt).toBe(2);
+      expect(writtenOutput.deliveryId).toBe("del-cli-cb-1");
+    } finally {
+      if (prevGatewayKey === undefined) delete process.env.MAGPIE_GATEWAY_KEY;
+      else process.env.MAGPIE_GATEWAY_KEY = prevGatewayKey;
+      if (prevGithubToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevGithubToken;
+      if (prevCallbackToken === undefined) delete process.env.PI_BOT_CALLBACK_TOKEN;
+      else process.env.PI_BOT_CALLBACK_TOKEN = prevCallbackToken;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces underlying retry error on timeout and aborts stale abandoned runs on subsequent requests", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-stale-run-"));
+    const remoteRepo = path.join(tmpDir, "remote.git");
+    const repoDir = path.join(tmpDir, "repo");
+    const railpackOutDir = path.join(tmpDir, "railpack");
+    const sessionPath = path.join(tmpDir, "session.sqlite");
+
+    await fs.mkdir(railpackOutDir, { recursive: true });
+    await fs.writeFile(path.join(railpackOutDir, "env.json"), "{}", "utf8");
+    await execFile("git", ["init", "--bare", "--initial-branch=main", remoteRepo]);
+    await execFile("git", ["clone", remoteRepo, repoDir]);
+    await execFile("git", ["checkout", "-B", "main"], { cwd: repoDir });
+    await execFile("git", ["config", "user.name", "Test"], { cwd: repoDir });
+    await execFile("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+    await fs.writeFile(path.join(repoDir, "README.md"), "# Test\n", "utf8");
+    await execFile("git", ["add", "."], { cwd: repoDir });
+    await execFile("git", ["-c", "commit.gpgsign=false", "commit", "-m", "init"], { cwd: repoDir });
+    await execFile("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
+    const headSha = (await execFile("git", ["rev-parse", "HEAD"], { cwd: repoDir })).stdout.trim();
+
+    // 1. Trigger a run against retry-fail-model that sleeps in retry and hits the 1s timeout.
+    const timedOut = await executeAgentTask(
+      {
+        outputPath: path.join(tmpDir, "out-1.json"),
+        sessionPath,
+        repoDir,
+        gatewayBaseUrl: "http://127.0.0.1:0",
+        remoteUrl: remoteRepo,
+        owner: "acme",
+        repo: "app",
+        baseSha: headSha,
+        targetSha: headSha,
+        targetBranch: "main",
+        defaultBranch: "main",
+        allowedPublishBranch: "pi-bot/issue-77",
+        deliveryId: "del-stale-1",
+        issueNumber: 77,
+        isPullRequest: false,
+        isForkPr: false,
+        requestId: "req-stale-fail",
+        prompt: "This will timeout retrying",
+        timeoutSeconds: 1,
+        autoPublish: "none",
+        gateway: {
+          baseUrl: gatewayBaseUrl,
+          api: "openai-completions",
+          providerId: "magpie-gateway",
+          modelId: "retry-fail-model",
+        },
+        magpieDir: path.join(tmpDir, "missing-magpie"),
+        magpieMcpEnabled: false,
+      },
+      {
+        magpieGatewayKey: "sk-magpie-key-test",
+        railpackOutDir,
+      },
+    );
+
+    expect(timedOut.success).toBe(false);
+    expect(timedOut.error).toContain("Agent execution timed out");
+    expect(timedOut.error).toContain("ECONNRESET simulated failure");
+    expect(timedOut.error).not.toContain("((");
+    expect(timedOut.error).not.toContain("))");
+
+    // 2. Persist an un-aborted live run in session.sqlite (simulating a crashed/killed prior turn),
+    //    then start executeAgentTask with a fresh requestId; it must abort the stale run and answer.
+    const models = createModels();
+    models.setProvider(
+      createMagpieProvider(
+        {
+          baseUrl: gatewayBaseUrl,
+          api: "openai-completions",
+          providerId: "magpie-gateway",
+          modelId: "stall-hang-model",
+        },
+        "sk-magpie-key-test",
+      ),
+    );
+    const registry = createRegistry();
+    registry.install(createCodingTools());
+    const storage = await openNodeSqliteStorage(sessionPath);
+    const staleHarness = await Harness.open(
+      storage,
+      {
+        models,
+        registry,
+        env: () => new NodeExecutionEnv({ cwd: repoDir }),
+      },
+      BACKGROUND_CONTEXT,
+    );
+    const staleRoot = await staleHarness.root(BACKGROUND_CONTEXT, {
+      agent: {
+        model: { provider: "magpie-gateway", modelId: "stall-hang-model" },
+        cwd: repoDir,
+      },
+    });
+    await staleRoot.configure(
+      { model: { provider: "magpie-gateway", modelId: "stall-hang-model" } },
+      BACKGROUND_CONTEXT,
+    );
+    staleHarness.resume();
+    await staleRoot.submit(
+      {
+        type: "input",
+        content: "Leftover abandoned request",
+        requestId: "req-abandoned-old",
+      },
+      BACKGROUND_CONTEXT,
+    );
+    let hasRunBeforeRecover = false;
+    for (let i = 0; i < 20; i += 1) {
+      hasRunBeforeRecover = await staleRoot.commit(async (tx) => {
+        const live = await tx.doc(LiveDoc, staleRoot.id);
+        return Boolean(live.run);
+      }, BACKGROUND_CONTEXT);
+      if (hasRunBeforeRecover) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(hasRunBeforeRecover).toBe(true);
+    await staleHarness.close(BACKGROUND_CONTEXT);
+
+    const recovered = await executeAgentTask(
+      {
+        outputPath: path.join(tmpDir, "out-2.json"),
+        sessionPath,
+        repoDir,
+        gatewayBaseUrl: "http://127.0.0.1:0",
+        remoteUrl: remoteRepo,
+        owner: "acme",
+        repo: "app",
+        baseSha: headSha,
+        targetSha: headSha,
+        targetBranch: "main",
+        defaultBranch: "main",
+        allowedPublishBranch: "pi-bot/issue-77",
+        deliveryId: "del-stale-2",
+        issueNumber: 77,
+        isPullRequest: false,
+        isForkPr: false,
+        requestId: "req-fresh-recover",
+        prompt: "Recover cleanly on new request",
+        timeoutSeconds: 15,
+        autoPublish: "none",
+        gateway: {
+          baseUrl: gatewayBaseUrl,
+          api: "openai-completions",
+          providerId: "magpie-gateway",
+          modelId: "gpt-4o-mini",
+        },
+        magpieDir: path.join(tmpDir, "missing-magpie"),
+        magpieMcpEnabled: false,
+      },
+      {
+        magpieGatewayKey: "sk-magpie-key-test",
+        railpackOutDir,
+      },
+    );
+
+    expect(recovered.success).toBe(true);
+    expect(recovered.response).toBeTruthy();
+
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("fails fast after repeated model retry errors instead of waiting for the task deadline", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-fail-fast-"));
+    const remoteRepo = path.join(tmpDir, "remote.git");
+    const repoDir = path.join(tmpDir, "repo");
+    const railpackOutDir = path.join(tmpDir, "railpack");
+    const sessionPath = path.join(tmpDir, "session.sqlite");
+
+    await fs.mkdir(railpackOutDir, { recursive: true });
+    await fs.writeFile(path.join(railpackOutDir, "env.json"), "{}", "utf8");
+    await execFile("git", ["init", "--bare", "--initial-branch=main", remoteRepo]);
+    await execFile("git", ["clone", remoteRepo, repoDir]);
+    await execFile("git", ["checkout", "-B", "main"], { cwd: repoDir });
+    await execFile("git", ["config", "user.name", "Test"], { cwd: repoDir });
+    await execFile("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+    await fs.writeFile(path.join(repoDir, "README.md"), "# Test\n", "utf8");
+    await execFile("git", ["add", "."], { cwd: repoDir });
+    await execFile("git", ["-c", "commit.gpgsign=false", "commit", "-m", "init"], { cwd: repoDir });
+    await execFile("git", ["push", "-u", "origin", "main"], { cwd: repoDir });
+    const headSha = (await execFile("git", ["rev-parse", "HEAD"], { cwd: repoDir })).stdout.trim();
+
+    const startedAt = Date.now();
+    const result = await executeAgentTask(
+      {
+        outputPath: path.join(tmpDir, "out.json"),
+        sessionPath,
+        repoDir,
+        gatewayBaseUrl: "http://127.0.0.1:0",
+        remoteUrl: remoteRepo,
+        owner: "acme",
+        repo: "app",
+        baseSha: headSha,
+        targetSha: headSha,
+        targetBranch: "main",
+        defaultBranch: "main",
+        allowedPublishBranch: "pi-bot/issue-88",
+        deliveryId: "del-fail-fast-1",
+        issueNumber: 88,
+        isPullRequest: false,
+        isForkPr: false,
+        requestId: "req-fail-fast",
+        prompt: "This must fail fast",
+        timeoutSeconds: 30,
+        autoPublish: "none",
+        gateway: {
+          baseUrl: gatewayBaseUrl,
+          api: "openai-completions",
+          providerId: "magpie-gateway",
+          modelId: "retry-fail-model",
+        },
+        magpieDir: path.join(tmpDir, "missing-magpie"),
+        magpieMcpEnabled: false,
+      },
+      {
+        magpieGatewayKey: "sk-magpie-key-test",
+        railpackOutDir,
+      },
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/model_error|Model request failed/);
+    expect(result.error).toContain("ECONNRESET simulated failure");
+    expect(Date.now() - startedAt).toBeLessThan(15_000);
+
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("resets the idle timeout while the agent keeps making forward progress", async () => {
+    const fixture = await createRepoFixture("pi-bot-progress-");
+    const progressEvents: string[] = [];
+    const startedAt = Date.now();
+    try {
+      const result = await executeAgentTask(
+        {
+          outputPath: path.join(fixture.tmpDir, "out.json"),
+          sessionPath: fixture.sessionPath,
+          repoDir: fixture.repoDir,
+          gatewayBaseUrl: "http://127.0.0.1:0",
+          remoteUrl: fixture.remoteRepo,
+          owner: "acme",
+          repo: "app",
+          baseSha: fixture.headSha,
+          targetSha: fixture.headSha,
+          targetBranch: "main",
+          defaultBranch: "main",
+          allowedPublishBranch: "pi-bot/issue-90",
+          deliveryId: "del-progress-1",
+          issueNumber: 90,
+          isPullRequest: false,
+          isForkPr: false,
+          requestId: "req-progress",
+          prompt: "Keep making steady progress",
+          timeoutSeconds: 1,
+          idleTimeoutSeconds: 1,
+          maxRuntimeSeconds: 0,
+          autoPublish: "none",
+          gateway: {
+            baseUrl: gatewayBaseUrl,
+            api: "openai-completions",
+            providerId: "magpie-gateway",
+            modelId: "steady-progress-model",
+          },
+          magpieDir: path.join(fixture.tmpDir, "missing-magpie"),
+          magpieMcpEnabled: false,
+        },
+        {
+          magpieGatewayKey: "sk-magpie-key-test",
+          railpackOutDir: fixture.railpackOutDir,
+          progressPollIntervalMs: 50,
+          onProgress: (iso) => progressEvents.push(iso),
+        },
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.response).toContain("Steady progress completed.");
+      expect(Date.now() - startedAt).toBeGreaterThan(2_000);
+      expect(progressEvents.length).toBeGreaterThan(0);
+    } finally {
+      await fs.rm(fixture.tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("refreshes GitHub tokens proactively and once after an auth failure", async () => {
+    let refreshCalls = 0;
+    const shellEnv: NodeJS.ProcessEnv = {
+      GITHUB_TOKEN: "old-token",
+      GH_TOKEN: "old-token",
+    };
+    const manager = new GithubTokenManager(
+      {
+        githubToken: "old-token",
+        githubTokenExpiresAt: new Date(Date.now() + 1_000).toISOString(),
+        tokenRefreshMarginMs: 60_000,
+        remoteUrl: "https://github.com/acme/app.git",
+        refreshGithubToken: async () => {
+          refreshCalls += 1;
+          return {
+            token: `new-token-${refreshCalls}`,
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          };
+        },
+      },
+      shellEnv,
+    );
+    try {
+      expect(await manager.getToken()).toBe("new-token-1");
+      expect(shellEnv.GITHUB_TOKEN).toBe("new-token-1");
+      expect(shellEnv.GH_TOKEN).toBe("new-token-1");
+
+      const retried = await manager.withGithubAuthRetry(async (token) => {
+        if (token === "new-token-1") {
+          throw new Error("remote: Invalid username or token.");
+        }
+        return token;
+      });
+      expect(retried).toBe("new-token-2");
+      expect(refreshCalls).toBe(2);
+      expect(shellEnv.GITHUB_TOKEN).toBe("new-token-2");
+    } finally {
+      manager.stop();
+    }
+
+    // Dynamic margin recomputation without explicit tokenRefreshMarginMs:
+    // Start with 400ms remaining -> initial margin=200ms (triggers proactive refresh immediately at 200ms),
+    // then refreshed token with 10s TTL gets margin=5s so getToken() at T+0 (5s+ remaining) still refreshes on demand
+    // at T-5s, NOT stuck at 200ms.
+    let dynamicCalls = 0;
+    const dynEnv: NodeJS.ProcessEnv = { GITHUB_TOKEN: "short-tok", GH_TOKEN: "short-tok" };
+    const dynManager = new GithubTokenManager(
+      {
+        githubToken: "short-tok",
+        githubTokenExpiresAt: new Date(Date.now() + 100).toISOString(),
+        refreshGithubToken: async () => {
+          dynamicCalls += 1;
+          return {
+            token: `dyn-tok-${dynamicCalls}`,
+            expiresAt: new Date(Date.now() + 10_000).toISOString(),
+          };
+        },
+      },
+      dynEnv,
+    );
+    try {
+      expect(await dynManager.getToken()).toBe("dyn-tok-1");
+      expect(dynamicCalls).toBe(1);
+      // 10s TTL => computed dynamic margin is 5s, so within 4s remaining? Wait: 10s - 5s = 5s > 0 -> not refreshed yet;
+      // Verify getToken() immediately returns cached dyn-tok-1 without extra call.
+      expect(await dynManager.getToken()).toBe("dyn-tok-1");
+      expect(dynamicCalls).toBe(1);
+    } finally {
+      dynManager.stop();
+    }
+  });
+
+  it("uses a refreshed GitHub token for bash and publishing", async () => {
+    const fixture = await createRepoFixture("pi-bot-token-refresh-");
+    const refreshCalls: string[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "http://127.0.0.1:9999/internal/refresh-github-token") {
+        refreshCalls.push(String(new Headers(init?.headers).get("authorization") ?? ""));
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            token: "ghs_refreshed_1",
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.startsWith("http://127.0.0.1:0/repos/")) {
+        return new Response(JSON.stringify({ message: "Not Found" }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    try {
+      const result = await executeAgentTask(
+        {
+          outputPath: path.join(fixture.tmpDir, "out.json"),
+          sessionPath: fixture.sessionPath,
+          repoDir: fixture.repoDir,
+          gatewayBaseUrl: "http://127.0.0.1:0",
+          remoteUrl: fixture.remoteRepo,
+          owner: "acme",
+          repo: "app",
+          baseSha: fixture.headSha,
+          targetSha: fixture.headSha,
+          targetBranch: "main",
+          defaultBranch: "main",
+          allowedPublishBranch: "pi-bot/issue-1",
+          deliveryId: "del-token-refresh-1",
+          issueNumber: 1,
+          isPullRequest: false,
+          isForkPr: false,
+          requestId: "req-token-refresh",
+          prompt: "Refresh the token and publish",
+          timeoutSeconds: 30,
+          idleTimeoutSeconds: 30,
+          maxRuntimeSeconds: 0,
+          githubTokenExpiresAt: new Date(Date.now() + 1_000).toISOString(),
+          autoPublish: "none",
+          gateway: {
+            baseUrl: gatewayBaseUrl,
+            api: "openai-completions",
+            providerId: "magpie-gateway",
+            modelId: "token-refresh-model",
+          },
+          magpieDir: path.join(fixture.tmpDir, "missing-magpie"),
+          magpieMcpEnabled: false,
+        },
+        {
+          magpieGatewayKey: "sk-magpie-key-test",
+          githubToken: "ghs_initial_1",
+          githubTokenExpiresAt: new Date(Date.now() + 1_000).toISOString(),
+          tokenRefreshMarginMs: 60_000,
+          refreshGithubToken: async () =>
+            await requestGithubTokenRefresh(
+              "http://127.0.0.1:9999/internal/refresh-github-token",
+              "callback-token",
+              {
+                jobId: 1,
+                attempt: 1,
+                deliveryId: "del-token-refresh-1",
+              },
+              { fetchImpl: fakeFetch },
+            ),
+          railpackOutDir: fixture.railpackOutDir,
+          fetchImpl: fakeFetch,
+        },
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.response).toContain("TOKEN=ghs_refreshed_1|ghs_refreshed_1");
+      expect(result.published?.branchName).toBe("pi-bot/issue-1");
+      expect(refreshCalls).toEqual(["Bearer callback-token"]);
+    } finally {
+      await fs.rm(fixture.tmpDir, { recursive: true, force: true });
+    }
   });
 });

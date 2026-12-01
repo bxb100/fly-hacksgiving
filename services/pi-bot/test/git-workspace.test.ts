@@ -10,6 +10,7 @@ import {
   buildGitBashEnv,
   cloneBaseRepo,
   commitAndPushChanges,
+  resolvePublishTarget,
   syncRepoToTarget,
 } from "../src/runner/git-workspace.js";
 
@@ -192,6 +193,56 @@ describe("Native git workspace operations", () => {
     });
     expect(pub3).toBeNull();
 
+    // Direct stacked child branches are allowed, and the parent ref stays untouched.
+    await fs.writeFile(path.join(workDir, "policy.txt"), "policy layer\n", "utf8");
+    const childPub = await commitAndPushChanges({
+      destDir: workDir,
+      owner: "acme",
+      repo: "app",
+      branchName: "pi-bot/issue-7-policy",
+      baseBranchForPr: "main",
+      allowedPublishBranch: "pi-bot/issue-7",
+      baselineSha: pub2!.commitSha,
+      issueNumber: 7,
+      deliveryId: "del-2",
+      commitMessage: "pi-bot: add policy layer",
+      remoteUrl: bareDir,
+    });
+    expect(childPub?.branchName).toBe("pi-bot/issue-7-policy");
+    expect(await git(bareDir, ["rev-parse", "refs/heads/pi-bot/issue-7-policy"])).toBe(
+      childPub?.commitSha,
+    );
+    expect(await git(bareDir, ["rev-parse", "refs/heads/pi-bot/issue-7"])).toBe(pub2?.commitSha);
+
+    // Sibling and nested branches are not direct children of the allowed branch.
+    await expect(
+      commitAndPushChanges({
+        destDir: workDir,
+        owner: "acme",
+        repo: "app",
+        branchName: "pi-bot/issue-8-policy",
+        baseBranchForPr: "main",
+        allowedPublishBranch: "pi-bot/issue-7",
+        baselineSha: childPub!.commitSha,
+        commitMessage: "bad sibling",
+        remoteUrl: bareDir,
+      }),
+    ).rejects.toThrow(/direct stacked child/);
+
+    await expect(
+      commitAndPushChanges({
+        destDir: workDir,
+        owner: "acme",
+        repo: "app",
+        branchName: "pi-bot/issue-7-policy/nested",
+        baseBranchForPr: "main",
+        allowedPublishBranch: "pi-bot/issue-7",
+        baselineSha: childPub!.commitSha,
+        commitMessage: "bad nested",
+        remoteUrl: bareDir,
+      }),
+    ).rejects.toThrow(/direct stacked child/);
+
     // Branch guard checks
     await expect(
       commitAndPushChanges({
@@ -355,5 +406,62 @@ describe("Native git workspace operations", () => {
       }
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("resolves PR head and direct stacked child publish targets", () => {
+    expect(
+      resolvePublishTarget({
+        defaultBranch: "main",
+        allowedPublishBranch: "pi-bot/issue-12",
+      }),
+    ).toEqual({
+      branchName: "pi-bot/issue-12",
+      baseBranch: "main",
+      stackedChild: false,
+    });
+
+    expect(
+      resolvePublishTarget({
+        branchName: "pi-bot/issue-12-policy",
+        defaultBranch: "main",
+        allowedPublishBranch: "pi-bot/issue-12",
+      }),
+    ).toEqual({
+      branchName: "pi-bot/issue-12-policy",
+      baseBranch: "pi-bot/issue-12",
+      stackedChild: true,
+    });
+
+    expect(() =>
+      resolvePublishTarget({
+        branchName: "main",
+        defaultBranch: "main",
+        allowedPublishBranch: "pi-bot/issue-12",
+      }),
+    ).toThrow(/protected\/default branch/);
+
+    expect(() =>
+      resolvePublishTarget({
+        branchName: "pi-bot/issue-12policy",
+        defaultBranch: "main",
+        allowedPublishBranch: "pi-bot/issue-12",
+      }),
+    ).toThrow(/direct stacked child/);
+
+    expect(() =>
+      resolvePublishTarget({
+        branchName: "pi-bot/issue-12-policy/nested",
+        defaultBranch: "main",
+        allowedPublishBranch: "pi-bot/issue-12",
+      }),
+    ).toThrow(/direct stacked child/);
+
+    expect(() =>
+      resolvePublishTarget({
+        branchName: "pi-bot/issue-12-policy",
+        defaultBranch: "main",
+        allowedPublishBranch: null,
+      }),
+    ).toThrow(/disabled/);
   });
 });

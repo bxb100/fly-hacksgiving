@@ -39,6 +39,9 @@ export interface BotEnv {
   readonly triageApi: TriageApiKind | undefined;
   readonly triageTimeoutMs: number;
   readonly taskTimeoutSeconds: number;
+  readonly idleTimeoutSeconds: number;
+  readonly maxRuntimeSeconds: number;
+  readonly spriteMaxRunAfterDisconnect: string;
   readonly railpackRunBuild: boolean;
   readonly concurrency: number;
   readonly jobMaxAttempts: number;
@@ -46,6 +49,9 @@ export interface BotEnv {
   readonly queueMaxPerRepo: number;
   readonly sessionMaxBytes: number;
   readonly maxTurns: number;
+  readonly callbackBaseUrl: string | undefined;
+  readonly execMode: "async" | "sync";
+  readonly reconcileIntervalSeconds: number;
 }
 
 function requireNonEmpty(env: Record<string, string | undefined>, name: string): string {
@@ -114,6 +120,30 @@ function parseTriageApi(raw: string | undefined): TriageApiKind | undefined {
   return undefined;
 }
 
+function resolveCallbackBaseUrl(
+  env: Record<string, string | undefined>,
+): string | undefined {
+  const explicit = env.PI_BOT_CALLBACK_URL?.trim();
+  if (explicit && explicit.length > 0) {
+    return explicit.replace(/\/+$/, "");
+  }
+  const flyAppName = env.FLY_APP_NAME?.trim();
+  if (flyAppName && flyAppName.length > 0) {
+    return `https://${flyAppName}.fly.dev`;
+  }
+  return undefined;
+}
+
+function parseExecMode(
+  raw: string | undefined,
+  callbackBaseUrl: string | undefined,
+): "async" | "sync" {
+  const v = raw?.trim().toLowerCase();
+  if (v === "sync") return "sync";
+  if (v === "async") return "async";
+  return callbackBaseUrl ? "async" : "sync";
+}
+
 export function resolveSpritesGithubGatewayUrl(
   env: Record<string, string | undefined> = process.env,
 ): string {
@@ -135,8 +165,16 @@ export function loadBotEnv(
   defaultRunnerPath = path.resolve(process.cwd(), "dist/runner.mjs"),
 ): BotEnv {
   const port = parsePositiveInt(env.PORT, 8080);
-  const timeout = parsePositiveInt(env.BOT_TASK_TIMEOUT_SECONDS, 600);
+  const idleTimeoutSeconds = parsePositiveInt(
+    env.BOT_IDLE_TIMEOUT_SECONDS,
+    parsePositiveInt(env.BOT_TASK_TIMEOUT_SECONDS, 300),
+  );
+  const maxRuntimeSeconds = parseNonNegativeInt(env.BOT_MAX_RUNTIME_SECONDS, 0);
+  const spriteMaxRunAfterDisconnect =
+    env.BOT_SPRITE_MAX_RUN_AFTER_DISCONNECT?.trim() ||
+    (maxRuntimeSeconds > 0 ? `${maxRuntimeSeconds + 120}s` : "24h");
   const associations = parseCsvList(env.BOT_ALLOWED_ASSOCIATIONS);
+  const callbackBaseUrl = resolveCallbackBaseUrl(env);
 
   return {
     port,
@@ -170,7 +208,10 @@ export function loadBotEnv(
     triageModel: env.PI_BOT_TRIAGE_MODEL?.trim() || undefined,
     triageApi: parseTriageApi(env.PI_BOT_TRIAGE_API),
     triageTimeoutMs: parsePositiveInt(env.PI_BOT_TRIAGE_TIMEOUT_MS, DEFAULT_TRIAGE_TIMEOUT_MS),
-    taskTimeoutSeconds: timeout,
+    taskTimeoutSeconds: idleTimeoutSeconds,
+    idleTimeoutSeconds,
+    maxRuntimeSeconds,
+    spriteMaxRunAfterDisconnect,
     railpackRunBuild: parseBool(env.RAILPACK_RUN_BUILD, false),
     concurrency: parsePositiveInt(env.PI_BOT_CONCURRENCY, 2),
     jobMaxAttempts: parsePositiveInt(env.PI_BOT_JOB_MAX_ATTEMPTS, 3),
@@ -178,5 +219,8 @@ export function loadBotEnv(
     queueMaxPerRepo: parsePositiveInt(env.PI_BOT_QUEUE_MAX_PER_REPO, 10),
     sessionMaxBytes: parsePositiveInt(env.PI_BOT_SESSION_MAX_BYTES, 64 * 1024 * 1024),
     maxTurns: parsePositiveInt(env.BOT_MAX_TURNS, 200),
+    callbackBaseUrl,
+    execMode: parseExecMode(env.PI_BOT_EXEC_MODE, callbackBaseUrl),
+    reconcileIntervalSeconds: parsePositiveInt(env.PI_BOT_RECONCILE_INTERVAL_SECONDS, 60),
   };
 }

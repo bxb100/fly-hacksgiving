@@ -59,7 +59,7 @@ func TestGuardRoutingAndCIDRPolicy(t *testing.T) {
 		}
 	}
 
-	// 3. Fly 6ON private IPv6 hitting API or MCP paths is proxied to API upstream with XFF.
+	// 3. Fly 6PN private IPv6 hitting API or MCP paths is proxied to API upstream with XFF.
 	for _, p := range []string{"/v1/models", "/mcp/magpie/hub"} {
 		apiSawXFF = ""
 		req := httptest.NewRequest(http.MethodPost, p, nil)
@@ -68,7 +68,7 @@ func TestGuardRoutingAndCIDRPolicy(t *testing.T) {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK || rec.Body.String() != "api-ok" {
-			t.Fatalf("6ON API path %s expected 200, got %d", p, rec.Code)
+			t.Fatalf("6PN API path %s expected 200, got %d", p, rec.Code)
 		}
 		if apiSawXFF != "fdaa:0:1234:a7b:1::2" {
 			t.Fatalf("expected X-Forwarded-For=fdaa:0:1234:a7b:1::2, got %q", apiSawXFF)

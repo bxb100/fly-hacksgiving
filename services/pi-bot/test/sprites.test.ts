@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -411,5 +412,117 @@ describe("Sprites adapter & toolkit", () => {
       }),
     ).rejects.toThrow(/Fly6PN tunnel\/DNS did not become ready for magpie-gateway\.flycast/);
     expect(execFileCalls).toHaveLength(1);
+  });
+
+  it("starts and manages detachable sessions without killing on disconnect and scrubs secrets", async () => {
+    class MockCommand extends EventEmitter {
+      closed = false;
+      killed = false;
+      close(): void {
+        this.closed = true;
+      }
+      kill(): void {
+        this.killed = true;
+      }
+    }
+
+    let currentSessions: Array<{ id: string | number; command: string; isActive: boolean }> = [
+      { id: "existing-1", command: "sleep 10", isActive: true },
+    ];
+    let lastCmd: MockCommand | undefined;
+    let createMode: "session-info" | "list-fallback" | "numeric-bash" | "ws-error" = "session-info";
+    const killCalls: Array<{ id: string; signal?: string; timeout?: string }> = [];
+
+    const mockSdkSprite = {
+      name: "pi-acme-async-1234",
+      createSession(
+        file: string,
+        args: string[],
+        _options?: Record<string, unknown>,
+      ) {
+        const cmd = new MockCommand();
+        lastCmd = cmd;
+        queueMicrotask(() => {
+          if (createMode === "ws-error") {
+            cmd.emit(
+              "error",
+              new Error(
+                "WebSocket error (url: wss://api.sprites.dev/v1/sprites/x/exec?env=PI_BOT_CALLBACK_TOKEN%3Dcbsecret123)",
+              ),
+            );
+            return;
+          }
+          cmd.emit("spawn");
+          if (createMode === "session-info") {
+            cmd.emit("message", { type: "session_info", id: "sess-from-msg" });
+          } else if (createMode === "numeric-bash") {
+            currentSessions = [
+              ...currentSessions,
+              { id: 59, command: `${file} ${args.join(" ")}`, isActive: false },
+            ];
+          } else {
+            currentSessions = [
+              ...currentSessions,
+              { id: "sess-from-list", command: `${file} ${args.join(" ")}`, isActive: true },
+            ];
+          }
+        });
+        return cmd;
+      },
+      async listSessions() {
+        return currentSessions;
+      },
+      async killSession(sessionId: string, signal?: string, timeout?: string) {
+        killCalls.push({ id: sessionId, signal, timeout });
+        return {
+          close() {},
+          async *[Symbol.asyncIterator]() {
+            yield { type: "complete" };
+          },
+        };
+      },
+    } as unknown as Sprite;
+
+    const instance = new FlySpriteInstance(mockSdkSprite);
+
+    const started1 = await instance.startDetachedSession("node", ["/opt/pi-bot/runner.mjs", "run-task"], {
+      cwd: "/workspace/repo",
+      env: { PI_BOT_CALLBACK_TOKEN: "cbsecret123" },
+      maxRunAfterDisconnect: "720s",
+    });
+    expect(started1.sessionId).toBe("sess-from-msg");
+    expect(lastCmd?.closed).toBe(true);
+    expect(lastCmd?.killed).toBe(false);
+
+    createMode = "list-fallback";
+    const started2 = await instance.startDetachedSession("node", ["/opt/pi-bot/runner.mjs", "run-task"]);
+    expect(started2.sessionId).toBe("sess-from-list");
+    expect(lastCmd?.closed).toBe(true);
+    expect(lastCmd?.killed).toBe(false);
+
+    createMode = "numeric-bash";
+    const started3 = await instance.startDetachedSession("bash", [
+      "-c",
+      "exec node /opt/pi-bot/runner.mjs run-task /var/lib/pi-bot/task.json",
+    ]);
+    expect(started3.sessionId).toBe("59");
+
+    const listed = await instance.listSessions();
+    expect(listed).toEqual(
+      currentSessions.map((s) => ({ ...s, id: String(s.id) })),
+    );
+
+    await instance.killSession("sess-from-list", "SIGTERM", "5s");
+    expect(killCalls).toEqual([{ id: "sess-from-list", signal: "SIGTERM", timeout: "5s" }]);
+
+    createMode = "ws-error";
+    let caught = "";
+    try {
+      await instance.startDetachedSession("node", ["runner.mjs"]);
+    } catch (err) {
+      caught = err instanceof Error ? err.message : String(err);
+    }
+    expect(caught).toContain("env=[REDACTED]");
+    expect(caught).not.toContain("cbsecret123");
   });
 });

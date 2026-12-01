@@ -12,6 +12,7 @@ import {
   defineExtension,
   defineTool,
   Harness,
+  LiveDoc,
   section,
   type Submission,
 } from "@earendil-works/pi-durable";
@@ -29,7 +30,13 @@ import type {
   SteerMessagePayload,
 } from "../shared/protocol.js";
 import { loadContextFiles, loadMagpieContext } from "./context-files.js";
-import { buildGitBashEnv, commitAndPushChanges, syncRepoToTarget } from "./git-workspace.js";
+import {
+  buildGitBashEnv,
+  commitAndPushChanges,
+  currentGitBranch,
+  resolvePublishTarget,
+  syncRepoToTarget,
+} from "./git-workspace.js";
 import { GitHubConnectorClient } from "./github-connector.js";
 import { createMagpieProvider } from "./provider.js";
 
@@ -42,6 +49,207 @@ const CONTINUE_PROMPT =
   "Your last response hit the output token limit (max_tokens) before finishing. Continue from where you left off and end with a concise summary.";
 
 const MAX_CUT_OFFS = 3;
+const MODEL_ERROR_ABORT_ATTEMPTS = 3;
+const MODEL_ERROR_POLL_INTERVAL_MS = 1_000;
+const DEFAULT_TOKEN_REFRESH_MARGIN_MS = 10 * 60_000;
+const DEFAULT_TOKEN_TTL_MS = 55 * 60_000;
+
+export interface GithubTokenRefreshResult {
+  readonly token: string;
+  readonly expiresAt?: string;
+}
+
+export interface GithubTokenManagerOptions {
+  readonly githubToken?: string;
+  readonly githubTokenExpiresAt?: string;
+  readonly refreshGithubToken?: () => Promise<GithubTokenRefreshResult | null>;
+  readonly tokenRefreshMarginMs?: number;
+  readonly remoteUrl?: string;
+  readonly gitIdentity?: GitIdentity;
+}
+
+function isGithubAuthError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /\b401\b|Authentication failed|Bad credentials|Invalid username or token|token.*expired|could not read Username/i.test(
+    message,
+  );
+}
+
+export class GithubTokenManager {
+  private currentToken: string | undefined;
+  private expiresAtMs: number | undefined;
+  private refreshTimer: NodeJS.Timeout | undefined;
+  private inFlightRefresh: Promise<string | undefined> | null = null;
+  private stopped = false;
+  private readonly explicitMarginMs: number | undefined;
+  private marginMs: number;
+
+  constructor(
+    private readonly options: GithubTokenManagerOptions,
+    private readonly shellEnv: NodeJS.ProcessEnv,
+  ) {
+    this.currentToken = options.githubToken;
+    const parsedExpiry = options.githubTokenExpiresAt
+      ? Date.parse(options.githubTokenExpiresAt)
+      : Number.NaN;
+    if (this.currentToken) {
+      this.expiresAtMs = Number.isFinite(parsedExpiry)
+        ? parsedExpiry
+        : Date.now() + DEFAULT_TOKEN_TTL_MS;
+    }
+    this.explicitMarginMs =
+      options.tokenRefreshMarginMs !== undefined
+        ? Math.max(100, options.tokenRefreshMarginMs)
+        : undefined;
+    this.marginMs = this.computeMarginMs(this.expiresAtMs);
+  }
+
+  private computeMarginMs(expiresAtMs: number | undefined): number {
+    if (this.explicitMarginMs !== undefined) {
+      return this.explicitMarginMs;
+    }
+    const ttlMs =
+      expiresAtMs !== undefined ? Math.max(0, expiresAtMs - Date.now()) : DEFAULT_TOKEN_TTL_MS;
+    return Math.min(DEFAULT_TOKEN_REFRESH_MARGIN_MS, Math.max(100, Math.floor(ttlMs / 2)));
+  }
+
+  start(): void {
+    this.scheduleRefresh();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.refreshTimer) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = undefined;
+    }
+  }
+
+  async getToken(): Promise<string | undefined> {
+    if (
+      this.currentToken &&
+      this.expiresAtMs !== undefined &&
+      Date.now() >= this.expiresAtMs - this.marginMs
+    ) {
+      await this.refresh(false);
+    }
+    return this.currentToken;
+  }
+
+  async withGithubAuthRetry<T>(fn: (token: string | undefined) => Promise<T>): Promise<T> {
+    const token = await this.getToken();
+    try {
+      return await fn(token);
+    } catch (error) {
+      if (!this.options.refreshGithubToken || !isGithubAuthError(error)) {
+        throw error;
+      }
+      const refreshed = await this.refresh(true);
+      if (!refreshed || refreshed === token) {
+        throw error;
+      }
+      return await fn(refreshed);
+    }
+  }
+
+  private scheduleRefresh(minDelayMs = 0): void {
+    if (
+      this.stopped ||
+      !this.options.refreshGithubToken ||
+      !this.currentToken ||
+      this.expiresAtMs === undefined
+    ) {
+      return;
+    }
+    if (this.refreshTimer) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = undefined;
+    }
+    const delayMs = Math.max(
+      minDelayMs,
+      Math.min(2_147_483_647, this.expiresAtMs - this.marginMs - Date.now()),
+    );
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined;
+      void this.refresh(false).then(() => {
+        if (this.stopped || this.refreshTimer !== undefined) return;
+        const expiredWindow =
+          this.expiresAtMs !== undefined && Date.now() >= this.expiresAtMs - this.marginMs;
+        this.scheduleRefresh(expiredWindow ? 60_000 : 0);
+      });
+    }, delayMs);
+    this.refreshTimer.unref?.();
+  }
+
+  private async refresh(force: boolean): Promise<string | undefined> {
+    const refreshFn = this.options.refreshGithubToken;
+    if (!refreshFn) return this.currentToken;
+    if (this.inFlightRefresh) {
+      return await this.inFlightRefresh;
+    }
+    if (
+      !force &&
+      this.currentToken &&
+      this.expiresAtMs !== undefined &&
+      Date.now() < this.expiresAtMs - this.marginMs
+    ) {
+      return this.currentToken;
+    }
+    const inFlight = (async (): Promise<string | undefined> => {
+      try {
+        const next = await refreshFn();
+        if (!next || typeof next.token !== "string" || next.token.length === 0) {
+          return this.currentToken;
+        }
+        this.applyToken(next.token, next.expiresAt);
+        return this.currentToken;
+      } catch {
+        return this.currentToken;
+      }
+    })().finally(() => {
+      this.inFlightRefresh = null;
+    });
+    this.inFlightRefresh = inFlight;
+    return await inFlight;
+  }
+
+  private applyToken(token: string, expiresAt?: string): void {
+    this.currentToken = token;
+    const parsed = expiresAt ? Date.parse(expiresAt) : Number.NaN;
+    this.expiresAtMs = Number.isFinite(parsed) ? parsed : Date.now() + DEFAULT_TOKEN_TTL_MS;
+    this.marginMs = this.computeMarginMs(this.expiresAtMs);
+    Object.assign(
+      this.shellEnv,
+      buildGitBashEnv(token, this.options.remoteUrl, this.options.gitIdentity),
+    );
+    this.scheduleRefresh();
+  }
+}
+
+interface WatchdogConfig {
+  readonly idleTimeoutMs: number;
+  readonly maxRuntimeMs: number | null;
+  readonly runStartedAtMs: number;
+  readonly pollIntervalMs: number;
+  readonly onProgress?: (progressAtIso: string) => void;
+}
+
+function contentProgressLength(content: unknown): number {
+  if (!Array.isArray(content)) return 0;
+  let total = 0;
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    const value = block as Record<string, unknown>;
+    if (value.type === "text" && typeof value.text === "string") {
+      total += value.text.length;
+    } else if (value.type === "thinking" && typeof value.thinking === "string") {
+      total += value.thinking.length;
+    } else if (value.type === "toolCall") {
+      total += JSON.stringify(value.arguments ?? {}).length;
+    }
+  }
+  return total;
+}
 
 function extractAssistantText(message: AssistantMessage | undefined): {
   text: string;
@@ -91,6 +299,7 @@ function buildSanitizedShellEnv(
   };
   // Never expose gateway or control-plane secrets to agent bash subprocesses.
   delete merged.MAGPIE_GATEWAY_KEY;
+  delete merged.PI_BOT_CALLBACK_TOKEN;
   delete merged.SPRITES_TOKEN;
   delete merged.GITHUB_APP_PRIVATE_KEY;
   delete merged.GITHUB_WEBHOOK_SECRET;
@@ -135,31 +344,195 @@ type SubmissionWaitOutcome =
       readonly error: string;
     };
 
+async function describeLiveTimeoutContext(
+  harnessRoot: Awaited<ReturnType<Harness["root"]>>,
+  context: typeof BACKGROUND_CONTEXT,
+): Promise<string> {
+  try {
+    const deadline = Date.now() + 1_500;
+    while (true) {
+      const info = await Promise.race([
+        harnessRoot.commit(async (tx) => {
+          const live = await tx.doc(LiveDoc, harnessRoot.id);
+          const retryError = live.generation?.retry?.error;
+          const messageError = live.generation?.message?.errorMessage;
+          const runFailure = live.runFailure
+            ? `${live.runFailure.reason}${live.runFailure.detail ? `: ${live.runFailure.detail}` : ""}`
+            : undefined;
+          const activeTools = (live.tools ?? [])
+            .filter((t) => t.status !== "done")
+            .map((t) => t.name);
+          return { retryError, messageError, runFailure, activeTools };
+        }, context),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 300)),
+      ]);
+
+      if (info) {
+        const parts: string[] = [];
+        if (info.retryError || info.messageError) {
+          parts.push(`last error: ${info.retryError ?? info.messageError}`);
+        } else if (info.runFailure) {
+          parts.push(`run failure: ${info.runFailure}`);
+        }
+        if (info.activeTools.length > 0) {
+          parts.push(`active tools: ${info.activeTools.join(", ")}`);
+        }
+        if (parts.length > 0) {
+          return `; ${parts.join("; ")}`;
+        }
+      }
+      if (Date.now() >= deadline) return "";
+      await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    }
+  } catch {
+    return "";
+  }
+}
+
+async function readLiveProgress(
+  harnessRoot: Awaited<ReturnType<Harness["root"]>>,
+  submission: Submission,
+  context: typeof BACKGROUND_CONTEXT,
+): Promise<{ readonly failure: string | null; readonly fingerprint: string }> {
+  return await harnessRoot.commit(async (tx) => {
+    const live = await tx.doc(LiveDoc, harnessRoot.id);
+    let failure: string | null = null;
+    const runFailure = live.runFailure;
+    if (runFailure?.reason === "model_error" && runFailure.inputs.includes(submission.id)) {
+      failure = `Model request failed: ${runFailure.detail ?? "unknown upstream error"}`;
+    } else {
+      const generation = live.generation;
+      if (
+        generation?.retry?.error &&
+        typeof generation.attempt === "number" &&
+        generation.attempt >= MODEL_ERROR_ABORT_ATTEMPTS
+      ) {
+        failure = `Model request failed after ${generation.attempt} attempts: ${generation.retry.error}`;
+      }
+    }
+
+    const fingerprint = JSON.stringify({
+      run: [live.run?.taskId ?? null, live.run?.turns ?? 0],
+      generation: contentProgressLength(live.generation?.message?.content),
+      tools: (live.tools ?? []).map((tool) => [
+        tool.callId,
+        tool.status,
+        tool.entry ?? null,
+        (tool.output?.length ?? 0) + (tool.droppedBytes ?? 0),
+      ]),
+      compactions: (live.compactions ?? []).map((compaction) => [
+        compaction.taskId,
+        compaction.attempt,
+      ]),
+    });
+    return { failure, fingerprint };
+  }, context);
+}
+
 async function awaitSubmissionOutcome(
   harnessRoot: Awaited<ReturnType<Harness["root"]>>,
   submission: Submission,
-  deadlineMs: number,
+  watchdog: WatchdogConfig,
 ): Promise<SubmissionWaitOutcome> {
   const context = BACKGROUND_CONTEXT;
-  const remainingMs = Math.max(1000, deadlineMs - Date.now());
-  let timer: NodeJS.Timeout | undefined;
-  const timeoutPromise = new Promise<"timeout">((resolve) => {
-    timer = setTimeout(() => resolve("timeout"), remainingMs);
+  let lastProgressAt = Date.now();
+  let lastFingerprint: string | undefined;
+  let stopped = false;
+  let pollTimer: NodeJS.Timeout | undefined;
+
+  type WatchdogOutcome =
+    | { readonly kind: "model_error"; readonly error: string }
+    | { readonly kind: "timeout"; readonly reason: "idle" | "max_runtime" };
+
+  const watchdogPromise = new Promise<WatchdogOutcome>((resolve) => {
+    const finish = (outcome: WatchdogOutcome): void => {
+      if (stopped) return;
+      stopped = true;
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = undefined;
+      }
+      resolve(outcome);
+    };
+
+    const tick = async (): Promise<void> => {
+      if (stopped) return;
+      try {
+        const snapshot = await readLiveProgress(harnessRoot, submission, context);
+        if (stopped) return;
+        if (snapshot.failure) {
+          finish({ kind: "model_error", error: snapshot.failure });
+          return;
+        }
+        if (lastFingerprint === undefined) {
+          lastFingerprint = snapshot.fingerprint;
+        } else if (snapshot.fingerprint !== lastFingerprint) {
+          lastFingerprint = snapshot.fingerprint;
+          lastProgressAt = Date.now();
+          try {
+            watchdog.onProgress?.(new Date(lastProgressAt).toISOString());
+          } catch {
+            // Progress reporting is best-effort.
+          }
+        }
+      } catch {
+        // Transient read failures must not trip the watchdog.
+      }
+      if (stopped) return;
+
+      const now = Date.now();
+      if (
+        watchdog.maxRuntimeMs !== null &&
+        now - watchdog.runStartedAtMs >= watchdog.maxRuntimeMs
+      ) {
+        finish({ kind: "timeout", reason: "max_runtime" });
+        return;
+      }
+      if (now - lastProgressAt >= watchdog.idleTimeoutMs) {
+        finish({ kind: "timeout", reason: "idle" });
+        return;
+      }
+      pollTimer = setTimeout(() => {
+        void tick();
+      }, watchdog.pollIntervalMs);
+      pollTimer.unref?.();
+    };
+
+    void tick();
   });
 
   const outcome = await Promise.race([
     submission.wait(context).then((settled) => ({ kind: "settled" as const, settled })),
-    timeoutPromise.then(() => ({ kind: "timeout" as const })),
+    watchdogPromise,
   ]);
-  if (timer) clearTimeout(timer);
+  stopped = true;
+  if (pollTimer) clearTimeout(pollTimer);
 
-  if (outcome.kind === "timeout") {
+  if (outcome.kind === "model_error") {
     await harnessRoot.abort(context).catch(() => undefined);
     return {
       status: "unanswered",
       text: "",
       stopReason: undefined,
-      error: "Agent execution timed out",
+      error: outcome.error,
+    };
+  }
+
+  if (outcome.kind === "timeout") {
+    const detailSuffix = await describeLiveTimeoutContext(harnessRoot, context);
+    await harnessRoot.abort(context).catch(() => undefined);
+    const seconds =
+      outcome.reason === "idle"
+        ? Math.round(watchdog.idleTimeoutMs / 1000)
+        : Math.round((watchdog.maxRuntimeMs ?? 0) / 1000);
+    return {
+      status: "unanswered",
+      text: "",
+      stopReason: undefined,
+      error:
+        outcome.reason === "idle"
+          ? `Agent execution timed out (no progress for ${seconds}s${detailSuffix})`
+          : `Agent execution timed out (max runtime ${seconds}s exceeded${detailSuffix})`,
     };
   }
 
@@ -197,7 +570,7 @@ async function submitAndWait(
   harnessRoot: Awaited<ReturnType<Harness["root"]>>,
   content: string,
   requestId: string,
-  deadlineMs: number,
+  watchdog: WatchdogConfig,
 ): Promise<SubmissionWaitOutcome> {
   const submission: Submission = await harnessRoot.submit(
     {
@@ -207,7 +580,7 @@ async function submitAndWait(
     },
     BACKGROUND_CONTEXT,
   );
-  return await awaitSubmissionOutcome(harnessRoot, submission, deadlineMs);
+  return await awaitSubmissionOutcome(harnessRoot, submission, watchdog);
 }
 
 /**
@@ -220,6 +593,11 @@ export async function executeAgentTask(
   options: {
     readonly magpieGatewayKey: string;
     readonly githubToken?: string;
+    readonly githubTokenExpiresAt?: string;
+    readonly refreshGithubToken?: () => Promise<GithubTokenRefreshResult | null>;
+    readonly onProgress?: (progressAtIso: string) => void;
+    readonly tokenRefreshMarginMs?: number;
+    readonly progressPollIntervalMs?: number;
     readonly railpackOutDir?: string;
     readonly fetchImpl?: typeof fetch;
   },
@@ -274,19 +652,6 @@ export async function executeAgentTask(
     }
   }
 
-  const syncMethod = await syncRepoToTarget({
-    destDir: payload.repoDir,
-    owner: payload.owner,
-    repo: payload.repo,
-    baseSha: payload.baseSha,
-    targetSha: payload.targetSha,
-    targetBranch: payload.targetBranch,
-    workBranch: payload.isForkPr ? null : payload.allowedPublishBranch,
-    ...(options.githubToken ? { token: options.githubToken } : {}),
-    ...(payload.remoteUrl ? { remoteUrl: payload.remoteUrl } : {}),
-    ...(payload.gitIdentity ? { gitIdentity: payload.gitIdentity } : {}),
-  });
-
   const railpackEnv = await loadRailpackEnv(options.railpackOutDir ?? "/opt/pi-bot");
   const shellEnv = buildSanitizedShellEnv(
     railpackEnv,
@@ -295,6 +660,40 @@ export async function executeAgentTask(
     payload.remoteUrl,
     payload.gitIdentity,
   );
+  const tokenManager = new GithubTokenManager(
+    {
+      ...(options.githubToken ? { githubToken: options.githubToken } : {}),
+      ...(options.githubTokenExpiresAt ?? payload.githubTokenExpiresAt
+        ? { githubTokenExpiresAt: options.githubTokenExpiresAt ?? payload.githubTokenExpiresAt }
+        : {}),
+      ...(options.refreshGithubToken
+        ? { refreshGithubToken: options.refreshGithubToken }
+        : {}),
+      ...(options.tokenRefreshMarginMs !== undefined
+        ? { tokenRefreshMarginMs: options.tokenRefreshMarginMs }
+        : {}),
+      ...(payload.remoteUrl ? { remoteUrl: payload.remoteUrl } : {}),
+      ...(payload.gitIdentity ? { gitIdentity: payload.gitIdentity } : {}),
+    },
+    shellEnv,
+  );
+
+  try {
+    const syncMethod = await tokenManager.withGithubAuthRetry((token) =>
+      syncRepoToTarget({
+        destDir: payload.repoDir,
+        owner: payload.owner,
+        repo: payload.repo,
+        baseSha: payload.baseSha,
+        targetSha: payload.targetSha,
+        targetBranch: payload.targetBranch,
+        workBranch: payload.isForkPr ? null : payload.allowedPublishBranch,
+        ...(token ? { token } : {}),
+        ...(payload.remoteUrl ? { remoteUrl: payload.remoteUrl } : {}),
+        ...(payload.gitIdentity ? { gitIdentity: payload.gitIdentity } : {}),
+      }),
+    );
+    tokenManager.start();
 
   let currentBaselineSha = payload.targetSha;
   let latestPublished: PublishOutcome | undefined;
@@ -307,24 +706,31 @@ export async function executeAgentTask(
     readonly prTitle?: string;
     readonly prBody?: string;
   }): Promise<PublishOutcome | null> {
-    await connector.assertBranchNotProtected(payload.owner, payload.repo, params.branchName);
-
-    const pushed = await commitAndPushChanges({
-      destDir: payload.repoDir,
-      owner: payload.owner,
-      repo: payload.repo,
+    const target = resolvePublishTarget({
       branchName: params.branchName,
-      baseBranchForPr: payload.defaultBranch,
+      defaultBranch: payload.defaultBranch,
       allowedPublishBranch: payload.allowedPublishBranch,
-      baselineSha: currentBaselineSha,
-      issueNumber: payload.issueNumber,
-      deliveryId: payload.deliveryId,
-      modelId: payload.gateway.modelId,
-      commitMessage: params.commitMessage,
-      ...(options.githubToken ? { token: options.githubToken } : {}),
-      ...(payload.remoteUrl ? { remoteUrl: payload.remoteUrl } : {}),
-      ...(payload.gitIdentity ? { gitIdentity: payload.gitIdentity } : {}),
     });
+    await connector.assertBranchNotProtected(payload.owner, payload.repo, target.branchName);
+
+    const pushed = await tokenManager.withGithubAuthRetry((token) =>
+      commitAndPushChanges({
+        destDir: payload.repoDir,
+        owner: payload.owner,
+        repo: payload.repo,
+        branchName: target.branchName,
+        baseBranchForPr: payload.defaultBranch,
+        allowedPublishBranch: payload.allowedPublishBranch,
+        baselineSha: currentBaselineSha,
+        issueNumber: payload.issueNumber,
+        deliveryId: payload.deliveryId,
+        modelId: payload.gateway.modelId,
+        commitMessage: params.commitMessage,
+        ...(token ? { token } : {}),
+        ...(payload.remoteUrl ? { remoteUrl: payload.remoteUrl } : {}),
+        ...(payload.gitIdentity ? { gitIdentity: payload.gitIdentity } : {}),
+      }),
+    );
     if (!pushed) {
       return null;
     }
@@ -338,7 +744,7 @@ export async function executeAgentTask(
         owner: payload.owner,
         repo: payload.repo,
         head: pushed.branchName,
-        base: payload.defaultBranch,
+        base: target.baseBranch,
         title: params.prTitle ?? params.commitMessage.split("\n")[0] ?? "pi-bot changes",
         body: params.prBody ?? "Automated changes proposed by pi-bot.",
       });
@@ -375,11 +781,21 @@ export async function executeAgentTask(
   const publishTool = defineTool({
     name: "github_publish_changes",
     description:
-      "Commit and push local changes in the repository via native git using the scoped GitHub token, optionally opening a Pull Request via the GitHub Sprites Connector.",
+      "Commit and push local changes in the repository via native git using the scoped GitHub token, optionally opening a Pull Request via the GitHub Sprites Connector. Direct stacked child branches are published against the allowed PR head branch.",
     parameters: obj({
-      branchName: opt(str({ description: "Target branch name (defaults to pi-bot/issue-<n>)" })),
+      branchName: opt(
+        str({
+          description:
+            "Target branch (defaults to the allowed PR head or issue branch; a direct child '<allowed>-<name>' creates a stacked branch)",
+        }),
+      ),
       commitMessage: str({ description: "Git commit message" }),
-      createPr: opt(bool({ description: "Open a Pull Request against the default branch" })),
+      createPr: opt(
+        bool({
+          description:
+            "Open a Pull Request against the default branch, or against the allowed parent branch for a stacked child",
+        }),
+      ),
       prTitle: opt(str({ description: "Pull Request title" })),
       prBody: opt(str({ description: "Pull Request body" })),
     }),
@@ -397,39 +813,61 @@ export async function executeAgentTask(
         };
       }
 
-      const branchName = args.branchName?.trim() || payload.allowedPublishBranch;
-      if (branchName === payload.defaultBranch || branchName !== payload.allowedPublishBranch) {
+      let target: ReturnType<typeof resolvePublishTarget>;
+      try {
+        target = resolvePublishTarget({
+          branchName: args.branchName,
+          defaultBranch: payload.defaultBranch,
+          allowedPublishBranch: payload.allowedPublishBranch,
+        });
+      } catch (error) {
         return {
           isError: true,
           output: [
             {
               type: "text",
-              text: `Refused to publish to branch "${branchName}". Only "${payload.allowedPublishBranch}" may be updated.`,
+              text: error instanceof Error ? error.message : String(error),
             },
           ],
         };
       }
 
-      const createPr = args.createPr ?? (!payload.isPullRequest && payload.autoPublish === "pr");
+      const createPr =
+        args.createPr ??
+        (target.stackedChild || (!payload.isPullRequest && payload.autoPublish === "pr"));
 
-      const published = await publishViaGitAndConnector({
-        branchName,
-        commitMessage: args.commitMessage,
-        createPr,
-        ...(args.prTitle ? { prTitle: args.prTitle } : {}),
-        ...(args.prBody ? { prBody: args.prBody } : {}),
-      });
+      try {
+        const published = await publishViaGitAndConnector({
+          branchName: target.branchName,
+          commitMessage: args.commitMessage,
+          createPr,
+          ...(args.prTitle ? { prTitle: args.prTitle } : {}),
+          ...(args.prBody ? { prBody: args.prBody } : {}),
+        });
 
-      if (!published) {
+        if (!published) {
+          return {
+            output: [
+              { type: "text", text: "No uncommitted changes or new commits found to publish." },
+            ],
+          };
+        }
+
+        latestPublished = published;
         return {
-          output: [{ type: "text", text: "No uncommitted changes or new commits found to publish." }],
+          output: [{ type: "text", text: JSON.stringify(published, null, 2) }],
+        };
+      } catch (error) {
+        return {
+          isError: true,
+          output: [
+            {
+              type: "text",
+              text: error instanceof Error ? error.message : String(error),
+            },
+          ],
         };
       }
-
-      latestPublished = published;
-      return {
-        output: [{ type: "text", text: JSON.stringify(published, null, 2) }],
-      };
     },
   });
 
@@ -443,7 +881,7 @@ export async function executeAgentTask(
           `Repository: ${payload.owner}/${payload.repo} (branch: ${payload.targetBranch}, sha: ${payload.targetSha}).`,
           payload.isForkPr || payload.allowedPublishBranch === null
             ? "A short-lived read-only repository GitHub token (`GITHUB_TOKEN` / `GH_TOKEN`) is available in `bash` for `git fetch`/`pull` and `gh`; pushing is disabled on this fork PR."
-            : `A short-lived repository-scoped GitHub token (\`GITHUB_TOKEN\` / \`GH_TOKEN\`) is available in \`bash\` for \`git\` (\`fetch\`/\`pull\`/\`push\`) and \`gh\`. Only push to \`${payload.allowedPublishBranch}\` and NEVER push to \`${payload.defaultBranch}\`.`,
+            : `A short-lived repository-scoped GitHub token (\`GITHUB_TOKEN\` / \`GH_TOKEN\`) is available in \`bash\` for \`git\` (\`fetch\`/\`pull\`/\`push\`) and \`gh\`. Only push to \`${payload.allowedPublishBranch}\` or a direct stacked child \`${payload.allowedPublishBranch}-<name>\` (its PR base must be \`${payload.allowedPublishBranch}\`), and NEVER push to \`${payload.defaultBranch}\`.`,
           "Use `github_connector_api` for GitHub REST API reads via the Sprites GitHub Connector and `github_publish_changes` to commit, push, and open/update PRs.",
           "Inspect files with `read`, make precise edits with `edit` or `write`, and verify changes with `bash`.",
         ].join("\n"),
@@ -503,6 +941,7 @@ export async function executeAgentTask(
         retry: { enabled: true, maxRetries: 3, baseDelayMs: 1000 },
         restartLimit: 5,
         steeringMode: "all",
+        afterFailedRun: "continue",
       },
       onReport: (report) => {
         const errMsg =
@@ -529,9 +968,53 @@ export async function executeAgentTask(
         maxTurns: payload.maxTurns ?? 200,
       },
     });
+    const hasStaleRun = await root.commit(async (tx) => {
+      const live = await tx.doc(LiveDoc, root.id);
+      if (!live.run) return false;
+      for (const subId of live.run.inputs) {
+        const sub = await tx.submission(subId);
+        if (sub?.requestId === payload.requestId) {
+          return false;
+        }
+      }
+      return true;
+    }, context);
     harness.resume();
+    if (hasStaleRun) {
+      await Promise.race([
+        root.abort(context).catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
+      ]);
+    }
+    await root.configure(
+      {
+        model: {
+          provider: payload.gateway.providerId,
+          modelId: payload.gateway.modelId,
+        },
+        cwd: payload.repoDir,
+        maxTurns: payload.maxTurns ?? 200,
+      },
+      context,
+    );
 
-    const deadlineMs = Date.now() + payload.timeoutSeconds * 1000;
+    const idleTimeoutMs = Math.max(
+      1000,
+      (payload.idleTimeoutSeconds ?? payload.timeoutSeconds) * 1000,
+    );
+    const maxRuntimeMs =
+      payload.maxRuntimeSeconds !== undefined && payload.maxRuntimeSeconds > 0
+        ? payload.maxRuntimeSeconds * 1000
+        : null;
+    const watchdog: WatchdogConfig = {
+      idleTimeoutMs,
+      maxRuntimeMs,
+      runStartedAtMs: Date.now(),
+      pollIntervalMs:
+        options.progressPollIntervalMs ??
+        Math.min(MODEL_ERROR_POLL_INTERVAL_MS, Math.max(50, Math.floor(idleTimeoutMs / 4))),
+      ...(options.onProgress ? { onProgress: options.onProgress } : {}),
+    };
     const admittedSteers: Array<{ deliveryId: string; submission: Submission }> = [];
     const steeredDeliveryIds: string[] = [];
     const processedSteerFiles = new Set<string>();
@@ -618,7 +1101,7 @@ export async function executeAgentTask(
       const continueIfCutOff = async (
         initial: Extract<SubmissionWaitOutcome, { status: "done" }>,
         requestPrefix: string,
-      ): Promise<boolean> => {
+      ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> => {
         let current = initial;
         let cutOffCount = 0;
         while (current.stopReason === "length" && cutOffCount < MAX_CUT_OFFS) {
@@ -627,10 +1110,13 @@ export async function executeAgentTask(
             root,
             CONTINUE_PROMPT,
             `${requestPrefix}-continue-${cutOffCount}`,
-            deadlineMs,
+            watchdog,
           );
           if (cont.status === "unanswered") {
-            return false;
+            return {
+              ok: false,
+              error: cont.error || "Run interrupted during continuation",
+            };
           }
           if (!seenAnswerIds.has(cont.answerId)) {
             seenAnswerIds.add(cont.answerId);
@@ -638,10 +1124,10 @@ export async function executeAgentTask(
           }
           current = cont;
         }
-        return true;
+        return { ok: true };
       };
 
-      const turn = await submitAndWait(root, payload.prompt, payload.requestId, deadlineMs);
+      const turn = await submitAndWait(root, payload.prompt, payload.requestId, watchdog);
 
       if (turn.status === "unanswered") {
         return {
@@ -655,11 +1141,12 @@ export async function executeAgentTask(
       seenAnswerIds.add(turn.answerId);
       if (turn.text) parts.push(turn.text);
 
-      if (!(await continueIfCutOff(turn, payload.requestId))) {
+      const contResult = await continueIfCutOff(turn, payload.requestId);
+      if (!contResult.ok) {
         return {
           success: false,
-          response: parts.join("\n\n") || "Run interrupted during continuation",
-          error: "Run interrupted during continuation",
+          response: parts.join("\n\n") || contResult.error,
+          error: contResult.error,
           syncMethod,
         };
       }
@@ -673,7 +1160,7 @@ export async function executeAgentTask(
       let steerIdx = 0;
       while (steerIdx < admittedSteers.length) {
         const item = admittedSteers[steerIdx++]!;
-        const steerOutcome = await awaitSubmissionOutcome(root, item.submission, deadlineMs);
+        const steerOutcome = await awaitSubmissionOutcome(root, item.submission, watchdog);
         if (steerOutcome.status !== "done") {
           continue;
         }
@@ -681,7 +1168,8 @@ export async function executeAgentTask(
         if (!seenAnswerIds.has(steerOutcome.answerId)) {
           seenAnswerIds.add(steerOutcome.answerId);
           if (steerOutcome.text) parts.push(steerOutcome.text);
-          if (!(await continueIfCutOff(steerOutcome, `steer-${item.deliveryId}`))) {
+          const steerCont = await continueIfCutOff(steerOutcome, `steer-${item.deliveryId}`);
+          if (!steerCont.ok) {
             break;
           }
         }
@@ -696,7 +1184,7 @@ export async function executeAgentTask(
           root,
           SUMMARY_PROMPT,
           `${payload.requestId}-summary`,
-          deadlineMs,
+          watchdog,
         );
         if (summary.status === "done" && summary.text) {
           parts.push(summary.text);
@@ -709,14 +1197,21 @@ export async function executeAgentTask(
         !payload.isForkPr &&
         payload.allowedPublishBranch !== null
       ) {
-        latestPublished =
-          (await publishViaGitAndConnector({
-            branchName: payload.allowedPublishBranch,
-            commitMessage: `pi-bot: address #${payload.issueNumber}`,
-            prTitle: `pi-bot: address #${payload.issueNumber}`,
-            prBody: `Automated changes for #${payload.issueNumber}.`,
-            createPr: !payload.isPullRequest && payload.autoPublish === "pr",
-          })) ?? undefined;
+        const worktreeBranch = await currentGitBranch(payload.repoDir);
+        if (worktreeBranch === payload.allowedPublishBranch) {
+          latestPublished =
+            (await publishViaGitAndConnector({
+              branchName: payload.allowedPublishBranch,
+              commitMessage: `pi-bot: address #${payload.issueNumber}`,
+              prTitle: `pi-bot: address #${payload.issueNumber}`,
+              prBody: `Automated changes for #${payload.issueNumber}.`,
+              createPr: !payload.isPullRequest && payload.autoPublish === "pr",
+            })) ?? undefined;
+        } else {
+          reports.push(
+            `auto_publish_skipped: worktree branch ${worktreeBranch ?? "<detached>"} is not "${payload.allowedPublishBranch}"`,
+          );
+        }
       }
 
       const finalResponse =
@@ -740,8 +1235,11 @@ export async function executeAgentTask(
         await (pollInFlight as Promise<void>).catch(() => undefined);
       }
     }
+    } finally {
+      await harness.close(context).catch(() => undefined);
+      checkpointAndBumpSessionRevision(payload.sessionPath);
+    }
   } finally {
-    await harness.close(context).catch(() => undefined);
-    checkpointAndBumpSessionRevision(payload.sessionPath);
+    tokenManager.stop();
   }
 }

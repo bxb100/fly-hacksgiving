@@ -26,6 +26,73 @@ export function defaultGitRemoteUrl(owner: string, repo: string): string {
   return `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
 }
 
+export interface PublishTarget {
+  readonly branchName: string;
+  readonly baseBranch: string;
+  readonly stackedChild: boolean;
+}
+
+function cleanBranchName(branchName: string): string {
+  return branchName.replace(/^refs\/heads\//, "").trim();
+}
+
+/**
+ * A direct stacked child is named `<allowed>-<suffix>`. Only one level is
+ * supported because the PR base is inferred from the allowed parent branch.
+ */
+export function isDirectStackedChildBranch(branchName: string, allowedBranch: string): boolean {
+  const parent = cleanBranchName(allowedBranch);
+  const clean = cleanBranchName(branchName);
+  const prefix = `${parent}-`;
+  if (!parent || !clean.startsWith(prefix)) return false;
+  const suffix = clean.slice(prefix.length);
+  if (!suffix || suffix.includes("/") || suffix.includes("..")) return false;
+  if (suffix.endsWith(".") || suffix.endsWith(".lock")) return false;
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(suffix);
+}
+
+export function isAllowedPublishBranch(branchName: string, allowedBranch: string): boolean {
+  const clean = cleanBranchName(branchName);
+  const allowed = cleanBranchName(allowedBranch);
+  return clean === allowed || isDirectStackedChildBranch(clean, allowed);
+}
+
+/**
+ * Resolve the target branch and the Pull Request base. A direct stacked child
+ * is based on the allowed PR head branch; the head branch itself is based on
+ * the repository default branch.
+ */
+export function resolvePublishTarget(options: {
+  readonly branchName?: string | undefined;
+  readonly defaultBranch: string;
+  readonly allowedPublishBranch: string | null;
+}): PublishTarget {
+  const allowed = options.allowedPublishBranch
+    ? cleanBranchName(options.allowedPublishBranch)
+    : null;
+  if (!allowed) {
+    throw new Error("Publishing is disabled for this task (e.g. fork pull request)");
+  }
+
+  const branchName = cleanBranchName(options.branchName?.trim() || allowed);
+  if (!branchName || branchName === options.defaultBranch) {
+    throw new Error(
+      `Refused to publish to protected/default branch "${branchName || options.defaultBranch}"`,
+    );
+  }
+  if (!isAllowedPublishBranch(branchName, allowed)) {
+    throw new Error(
+      `Refused to publish to branch "${branchName}". Allowed: "${allowed}" or a direct stacked child "${allowed}-<name>".`,
+    );
+  }
+
+  return {
+    branchName,
+    baseBranch: branchName === allowed ? options.defaultBranch : allowed,
+    stackedChild: branchName !== allowed,
+  };
+}
+
 function isHttpRemote(remoteUrl: string): boolean {
   return remoteUrl.startsWith("https://") || remoteUrl.startsWith("http://");
 }
@@ -213,6 +280,14 @@ export async function syncRepoToTarget(options: {
   return fetched || currentHead !== options.targetSha ? "git" : "none";
 }
 
+export async function currentGitBranch(destDir: string): Promise<string | null> {
+  const branch = await runGit(destDir, ["symbolic-ref", "--short", "-q", "HEAD"]).catch(
+    () => "",
+  );
+  const clean = branch.trim();
+  return clean || null;
+}
+
 /**
  * Commit any uncommitted working-tree changes (while respecting any commits already
  * created locally by the agent) and push to `branchName` via native `git push`.
@@ -233,7 +308,7 @@ export async function commitAndPushChanges(options: {
   readonly remoteUrl?: string;
   readonly gitIdentity?: GitIdentity;
 }): Promise<{ branchName: string; commitSha: string; commitUrl: string } | null> {
-  const cleanBranch = options.branchName.replace(/^refs\/heads\//, "").trim();
+  const cleanBranch = cleanBranchName(options.branchName);
   if (options.allowedPublishBranch === null) {
     throw new Error("Publishing is disabled for this task (e.g. fork pull request)");
   }
@@ -242,10 +317,12 @@ export async function commitAndPushChanges(options: {
       `Refused to publish to protected/default branch "${cleanBranch || options.baseBranchForPr}"`,
     );
   }
-  if (options.allowedPublishBranch !== undefined && cleanBranch !== options.allowedPublishBranch) {
-    throw new Error(
-      `Refused to publish to branch "${cleanBranch}" (allowed: "${options.allowedPublishBranch}")`,
-    );
+  if (options.allowedPublishBranch !== undefined) {
+    resolvePublishTarget({
+      branchName: cleanBranch,
+      defaultBranch: options.baseBranchForPr,
+      allowedPublishBranch: options.allowedPublishBranch,
+    });
   }
 
   const remoteUrl = options.remoteUrl ?? defaultGitRemoteUrl(options.owner, options.repo);

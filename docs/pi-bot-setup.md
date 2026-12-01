@@ -5,10 +5,10 @@ Deploy `services/pi-bot` on Fly.io to run a `@bot` coding agent backed by **Fly 
 ## 1. Prerequisites
 
 1. A deployed `magpie-gateway` instance (see [services/magpie/README.md](../services/magpie/README.md)) with:
-    - Private Flycast IPv6 allocated (`mise run flycast` in `services/magpie`) so `http://magpie-gateway.flycast` reaches the gateway over Fly 6ON (`fdaa::/16`).
+    - Private Flycast IPv6 allocated (`mise run flycast` in `services/magpie`) if you need Fly Proxy to wake a suspended gateway. Prefer direct 6PN (`http://magpie-gateway.internal:3425`) when the gateway is kept warm with `min_machines_running = 1`.
     - `ingress-guard` active so Web UI (`3430`) remains reachable via `MAGPIE_WEB_KEY` while `/v1/*` and `/mcp/*` API routes are restricted to `MAGPIE_API_ALLOW_CIDRS` (`fdaa::/16,127.0.0.0/8,::1/128`), and `:3425` serves LAN/6PN API traffic (`MAGPIE_ALLOW_IPS="fdaa::/16"`).
     - An enabled gateway key (`sk-magpie-key-...`).
-2. A Fly.io organization with Sprites enabled (`SPRITES_TOKEN`, see [Generating `SPRITES_TOKEN`](#generating-sprites_token)) and Sprites Fly6ON enabled when reaching `http://magpie-gateway.flycast` from Sprites.
+2. A Fly.io organization with Sprites enabled (`SPRITES_TOKEN`, see [Generating `SPRITES_TOKEN`](#generating-sprites_token)) and Sprites Fly6PN enabled when reaching `http://magpie-gateway.internal:3425` from Sprites.
 3. A GitHub App installed on target repositories.
 4. A **GitHub Sprites Connector** configured at your Fly organization level with an access policy allowing `pi-bot` Sprites (name prefix `pi-`, label `managed-by:pi-bot`) to call GitHub API routes.
 
@@ -23,7 +23,7 @@ Repositories are onboarded and kept in sync through Renovate-style Pull Requests
 
 ```yaml
 gateway:
-  url: http://magpie-gateway.flycast
+  url: http://magpie-gateway.internal:3425
   token: sk-magpie-key-...
 model: claude-sonnet-4-6
 allow_users:
@@ -124,7 +124,7 @@ Create a GitHub App with:
         - **Bootstrap (`materialize`)**: `contents: read`, `metadata: read`.
         - **Fork PR tasks**: `contents: read`, `pull_requests: read`, `issues: read`, `metadata: read`.
         - **Writable Issue/PR tasks**: `contents: write`, `pull_requests: write`, `issues: read`, `metadata: read`.
-    - The token is injected only as a transient environment variable (`GITHUB_TOKEN` / `GH_TOKEN` plus ephemeral `GIT_CONFIG_*` credential helper) for that single process, never written into `.git/config` or Sprite checkpoints, and immediately revoked (`DELETE /installation/token`) in `finally` as soon as the command finishes.
+    - The token is injected only as a transient environment variable (`GITHUB_TOKEN` / `GH_TOKEN` plus ephemeral `GIT_CONFIG_*` credential helper) for that single process, never written into `.git/config` or Sprite checkpoints. A runner approaching token expiry (or hitting a `401`) requests a replacement through `POST /internal/refresh-github-token`; every token minted for the attempt is revoked (`DELETE /installation/token`) in `finally`.
     - The GitHub App private key never leaves the control plane.
 2. **Fly Sprites GitHub Connector (`SPRITES_GITHUB_GATEWAY_URL`) for REST API & PR Operations**:
     - Authorize the **GitHub** connector in your Fly Sprites dashboard.
@@ -136,8 +136,15 @@ Create a GitHub App with:
 
 ## 5. Connecting `pi-bot` & Sprites to `magpie-gateway`
 
-- **Private Flycast (Default)**: `MAGPIE_GATEWAY_URL=http://magpie-gateway.flycast` routes traffic over Fly's private 6ON network (`fdaa::/16`), waking `magpie-gateway` automatically while keeping `/v1/*` and `/mcp/*` blocked on the public internet via `ingress-guard`.
+- **Direct 6PN (Recommended when warm)**: `MAGPIE_GATEWAY_URL=http://magpie-gateway.internal:3425` connects straight to Magpie over Fly 6PN (`fdaa::/16`), bypassing Fly Proxy. Use this with `min_machines_running = 1` on `magpie-gateway`. Fly Proxy enforces a non-configurable `TCP_USER_TIMEOUT` of 30 seconds; long SSE replies whose reader stalls for 30 seconds (for example, while the runner commits a multi-megabyte reasoning burst to SQLite) are reset with `read ECONNRESET` even when `http_options.idle_timeout` is 600.
+- **Flycast (auto-start)**: `MAGPIE_GATEWAY_URL=http://magpie-gateway.flycast` routes traffic through Fly Proxy, which can wake a suspended `magpie-gateway` Machine but is subject to the proxy's 30-second `TCP_USER_TIMEOUT`.
 - **Gateway Key**: Set `MAGPIE_GATEWAY_KEY` (`sk-magpie-key-...`) as a Fly secret on `pi-bot` (used for onboarding and as fallback when `.github/magpie.yaml` omits `gateway.token`).
+
+### Gateway Warmth and Timeouts
+
+- `services/magpie/fly.toml` sets `[http_service.http_options] idle_timeout = 600` so long model streams can go longer than Fly's default 60 seconds between chunks. This does **not** lift Fly Proxy's separate, non-configurable 30-second `TCP_USER_TIMEOUT`; use direct 6PN (`http://magpie-gateway.internal:3425`) for long streams.
+- `min_machines_running = 1` is recommended for production. With `auto_stop_machines = "suspend"` and `min_machines_running = 0`, the gateway suspends after idle and the next request pays a cold start; a suspend/resume cycle can also surface as `ECONNRESET` during a long model stream. Setting it to `1` keeps one 1 GB Machine warm at the cost of idle capacity.
+- A `machine became reachable in 3.4s` line in `fly logs` is a Fly Machine cold-start measurement, not model latency. pi-bot's own model stream timeout is 120 seconds, so a 3-second cold start does not require a timeout change.
 
 ### Operational Tuning Variables
 
@@ -148,6 +155,9 @@ Create a GitHub App with:
 - `PI_BOT_CONCURRENCY` (default `2`): concurrent repository workers (jobs within the same repository remain strictly serialized).
 - `PI_BOT_JOB_MAX_ATTEMPTS` (default `3`): crash-loop limit before marking an interrupted/expired job as failed.
 - `PI_BOT_LEASE_SECONDS` (default `900`): job lease window renewed via heartbeat every 30s.
+- `BOT_IDLE_TIMEOUT_SECONDS` (default `300`, falls back to legacy `BOT_TASK_TIMEOUT_SECONDS` when set): abort a runner after this many seconds without forward progress. Progress is derived from `pi.live` run turns, streamed generation content, tool output, and compactions; it is not a wall-clock task limit. The deployed `services/pi-bot/fly.toml` sets `1200` because the bash tool permits individual commands to run for up to 900 seconds, and a silent build/test step produces no incremental progress.
+- `BOT_MAX_RUNTIME_SECONDS` (default `0`, unlimited): optional hard wall-clock cap for a runner task.
+- `BOT_SPRITE_MAX_RUN_AFTER_DISCONNECT` (default `24h`, or `BOT_MAX_RUNTIME_SECONDS + 120s` when a max runtime is set): Fly Sprite `max_run_after_disconnect` value for detached runner sessions.
 - `PI_BOT_QUEUE_MAX_PER_REPO` (default `10`): per-repository pending queue limit before returning HTTP `429`.
 - `PI_BOT_SESSION_MAX_BYTES` (default `67108864`): maximum `session.sqlite` size synced back from a Sprite.
 - `BOT_MAX_TURNS` (default `200`): `pi-durable` per-run turn limit.
@@ -157,6 +167,9 @@ Create a GitHub App with:
 - `PI_BOT_TRIAGE_MODEL` (optional): default slow-path triage model (e.g. `jev/system-one` or `gpt-4o-mini`); when unset in both env and `.github/magpie.yaml`, non-trigger messages default to `ignore`.
 - `PI_BOT_TRIAGE_API` (optional): override inferred triage wire protocol (`system-one`, `openai-completions`, or `openai-responses`).
 - `PI_BOT_TRIAGE_TIMEOUT_MS` (default `15000`): slow-path triage HTTP timeout in milliseconds.
+- `PI_BOT_CALLBACK_URL` (optional, auto-derived as `https://${FLY_APP_NAME}.fly.dev` on Fly.io): public base URL posted to by Sprite runners (`POST /internal/task-complete`) to wake an auto-stopped `pi-bot` Machine when a detached session finishes, and (`POST /internal/refresh-github-token`) to refresh an expiring scoped GitHub token mid-task.
+- `PI_BOT_EXEC_MODE` (default `async` when `PI_BOT_CALLBACK_URL` or `FLY_APP_NAME` is set, otherwise `sync`): Sprite dispatch mode (`async` uses detachable Sprite sessions so `auto_stop_machines = "stop"` never aborts active tasks; `sync` holds the exec connection open).
+- `PI_BOT_RECONCILE_INTERVAL_SECONDS` (default `60`): reconciliation interval for checking active/exited detached Sprite sessions and recovering missed callbacks.
 
 ## 6. OpenTofu Provisioning & Deployment
 

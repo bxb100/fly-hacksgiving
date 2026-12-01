@@ -33,14 +33,16 @@ async function main(): Promise<void> {
     orchestrator,
   });
 
-  // Resume queued/interrupted jobs and start periodic Magpie configuration drift checks.
+  // Resume queued/interrupted jobs, reconcile any remotely dispatched Sprite tasks,
+  // and start periodic Magpie configuration drift checks.
   orchestrator.kick();
+  orchestrator.startReconciler();
   magpieSync.startScheduler();
 
   const server = createWebhookServer({ env, db, github, orchestrator, magpieSync });
   server.listen(env.port, "::", () => {
     console.log(
-      `[pi-bot] Listening on [::]:${env.port} (trigger=${env.botTrigger}, gateway=${env.magpieGatewayUrl})`,
+      `[pi-bot] Listening on [::]:${env.port} (trigger=${env.botTrigger}, gateway=${env.magpieGatewayUrl}, execMode=${env.execMode}, callback=${env.callbackBaseUrl ?? "disabled"})`,
     );
   });
 
