@@ -194,10 +194,10 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
       botAllowedUsers: [],
       debounceMs: 0,
       inFlightMode: "rerun",
-      triageEnabled: true,
-      triageModel: undefined,
-      triageApi: undefined,
-      triageTimeoutMs: 15_000,
+      decisionEnabled: true,
+      decisionModel: undefined,
+      decisionApi: undefined,
+      decisionTimeoutMs: 15_000,
       taskTimeoutSeconds: 30,
       idleTimeoutSeconds: 30,
       maxRuntimeSeconds: 0,
@@ -289,6 +289,10 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
     const customOnboardedYaml = onboardedYaml + [
       "allow_users:",
       "  - 778899",
+      "decision:",
+      "  enabled: true",
+      "  api: system-one",
+      "  model: jev/system-one",
       "reply:",
       "  debounce_ms: 2500",
       "  in_flight_mode: steer",
@@ -334,6 +338,11 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
     expect(syncCfg.sync.skills).toEqual(["alpha", "beta"]);
     expect(syncCfg.gateway?.token).toBe("sk-magpie-key-sync");
     expect(syncCfg.allowUsers).toEqual(["778899"]);
+    expect(syncCfg.decision).toEqual({
+      enabled: true,
+      api: "system-one",
+      model: "jev/system-one",
+    });
     expect(syncCfg.reply).toEqual({ debounceMs: 2500, inFlightMode: "steer" });
 
     // 7. Merging Sync PR enqueues another refresh_snapshot to update Fly Sprite base checkpoint

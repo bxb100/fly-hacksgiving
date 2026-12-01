@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_MAGPIE_GATEWAY_URL,
   DEFAULT_SYNC_INTERVAL_MINUTES,
+  inferDecisionApi,
   inferMagpieApi,
-  inferTriageApi,
   parseMagpieYaml,
   resolveGatewayConfig,
   resolveGatewayToken,
@@ -70,12 +70,20 @@ describe("parseMagpieYaml & serializeMagpieYaml", () => {
     ).toThrow(/positive number/);
   });
 
-  it("parses and round-trips allow_users and reply debounce/steer/triage settings", () => {
+  it("parses and round-trips allow_users, root decision, and reply debounce/steer settings", () => {
     const raw = [
       "model: claude-sonnet-4-6",
       "allow_users:",
       "  - Alice",
       "  - 123456",
+      "decision:",
+      "  enabled: true",
+      "  api: system-one",
+      "  model: jev/system-one",
+      "  timeout_ms: 8000",
+      "  min_confidence: 0.6",
+      "  min_probability: 0.7",
+      "  noul_threshold: 0.55",
       "reply:",
       "  debounce_ms: 2500",
       "  in_flight_mode: steer",
@@ -83,18 +91,19 @@ describe("parseMagpieYaml & serializeMagpieYaml", () => {
       "    explicit_trigger_only: true",
       "    same_actor_only: false",
       "    max_steers_per_turn: 4",
-      "  triage:",
-      "    enabled: true",
-      "    api: system-one",
-      "    model: jev/system-one",
-      "    timeout_ms: 8000",
-      "    min_confidence: 0.6",
-      "    min_probability: 0.7",
-      "    noul_threshold: 0.55",
     ].join("\n");
 
     const parsed = parseMagpieYaml(raw);
     expect(parsed.allowUsers).toEqual(["Alice", "123456"]);
+    expect(parsed.decision).toEqual({
+      enabled: true,
+      api: "system-one",
+      model: "jev/system-one",
+      timeoutMs: 8000,
+      minConfidence: 0.6,
+      minProbability: 0.7,
+      noulThreshold: 0.55,
+    });
     expect(parsed.reply).toEqual({
       debounceMs: 2500,
       inFlightMode: "steer",
@@ -102,15 +111,6 @@ describe("parseMagpieYaml & serializeMagpieYaml", () => {
         explicitTriggerOnly: true,
         sameActorOnly: false,
         maxSteersPerTurn: 4,
-      },
-      triage: {
-        enabled: true,
-        api: "system-one",
-        model: "jev/system-one",
-        timeoutMs: 8000,
-        minConfidence: 0.6,
-        minProbability: 0.7,
-        noulThreshold: 0.55,
       },
     });
 
@@ -120,19 +120,18 @@ describe("parseMagpieYaml & serializeMagpieYaml", () => {
     const openaiCfg = parseMagpieYaml(
       [
         "model: claude-sonnet-4-6",
-        "reply:",
-        "  triage:",
-        "    api: openai-responses",
-        "    model: gpt-5-mini",
+        "decision:",
+        "  api: openai-responses",
+        "  model: gpt-5-mini",
       ].join("\n"),
     );
-    expect(openaiCfg.reply?.triage).toEqual({
+    expect(openaiCfg.decision).toEqual({
       api: "openai-responses",
       model: "gpt-5-mini",
     });
   });
 
-  it("validates allow_users and reply fields strictly", () => {
+  it("validates allow_users, decision, reply fields strictly, and rejects legacy reply.triage", () => {
     expect(() =>
       parseMagpieYaml("model: claude-sonnet-4-6\nallow_users: alice\n"),
     ).toThrow(/allow_users/);
@@ -143,20 +142,23 @@ describe("parseMagpieYaml & serializeMagpieYaml", () => {
       parseMagpieYaml("model: claude-sonnet-4-6\nreply:\n  debounce_ms: -1\n"),
     ).toThrow(/debounce_ms/);
     expect(() =>
-      parseMagpieYaml("model: claude-sonnet-4-6\nreply:\n  triage:\n    min_confidence: 1.5\n"),
+      parseMagpieYaml("model: claude-sonnet-4-6\nreply:\n  triage:\n    enabled: true\n"),
+    ).toThrow(/reply\.triage.*no longer supported/);
+    expect(() =>
+      parseMagpieYaml("model: claude-sonnet-4-6\ndecision:\n  min_confidence: 1.5\n"),
     ).toThrow(/min_confidence/);
     expect(() =>
       parseMagpieYaml(
-        "model: claude-sonnet-4-6\nreply:\n  triage:\n    api: openai-completions\n    model: gpt-4o-mini\n    noul_threshold: 0.5\n",
+        "model: claude-sonnet-4-6\ndecision:\n  api: openai-completions\n  model: gpt-4o-mini\n  noul_threshold: 0.5\n",
       ),
     ).toThrow(/only apply to `api: system-one`/);
   });
 
-  it("infers system-one vs openai-completions triage protocol from model name", () => {
-    expect(inferTriageApi("jev/system-one")).toBe("system-one");
-    expect(inferTriageApi("jev-latest")).toBe("system-one");
-    expect(inferTriageApi("typesafe/system-one")).toBe("system-one");
-    expect(inferTriageApi("gpt-4o-mini")).toBe("openai-completions");
+  it("infers system-one vs openai-completions decision protocol from model name", () => {
+    expect(inferDecisionApi("jev/system-one")).toBe("system-one");
+    expect(inferDecisionApi("jev-latest")).toBe("system-one");
+    expect(inferDecisionApi("typesafe/system-one")).toBe("system-one");
+    expect(inferDecisionApi("gpt-4o-mini")).toBe("openai-completions");
   });
 });
 

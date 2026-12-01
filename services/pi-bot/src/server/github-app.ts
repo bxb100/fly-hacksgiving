@@ -4,9 +4,9 @@ import { createAppAuth } from "@octokit/auth-app";
 import { request as octokitRequest } from "@octokit/request";
 
 import { fetchWithRetry } from "../shared/http.js";
-import type { GitIdentity } from "../shared/protocol.js";
+import type { GitHubPermissionLevel, GitIdentity } from "../shared/protocol.js";
 
-export type GitHubPermissionLevel = "read" | "write";
+export type { GitHubPermissionLevel };
 
 export interface ScopedInstallationTokenOptions {
   readonly installationId: number;

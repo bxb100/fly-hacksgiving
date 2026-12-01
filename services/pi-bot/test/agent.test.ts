@@ -316,6 +316,96 @@ describe("pi-durable agent runner with magpie-gateway", () => {
           return;
         }
 
+        if (body.model === "perm-escalation-model") {
+          const toolCount = body.messages.filter((m) => m.role === "tool").length;
+          let toolName = "bash";
+          let toolArgs: Record<string, unknown> = {};
+          if (toolCount === 0) {
+            toolName = "github_request_token_permissions";
+            toolArgs = {
+              permissions: { actions: "write" },
+              reason: "Attempt unapproved workflow write",
+            };
+          } else if (toolCount === 1) {
+            toolName = "github_request_token_permissions";
+            toolArgs = {
+              permissions: { issues: "write" },
+              reason: "Add bug label as requested by user",
+            };
+          } else if (toolCount === 2) {
+            toolArgs = { command: 'printf "ESCALATED=%s|%s" "$GITHUB_TOKEN" "$GH_TOKEN"' };
+          } else {
+            const toolText = body.messages
+              .filter((m) => m.role === "tool")
+              .map((m) => JSON.stringify(m.content))
+              .join("|");
+            sendSse(res, [
+              {
+                id: "chatcmpl-perm-final",
+                object: "chat.completion.chunk",
+                created: 1700000001,
+                model: body.model,
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      role: "assistant",
+                      content: `Escalation test complete. ${toolText}`,
+                    },
+                    finish_reason: null,
+                  },
+                ],
+              },
+              {
+                id: "chatcmpl-perm-final",
+                object: "chat.completion.chunk",
+                created: 1700000001,
+                model: body.model,
+                choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+                usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+              },
+            ]);
+            return;
+          }
+          sendSse(res, [
+            {
+              id: `chatcmpl-perm-${toolCount}`,
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: body.model,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: `call_perm_${toolCount}`,
+                        type: "function",
+                        function: {
+                          name: toolName,
+                          arguments: JSON.stringify(toolArgs),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            },
+            {
+              id: `chatcmpl-perm-${toolCount}`,
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: body.model,
+              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+              usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+            },
+          ]);
+          return;
+        }
+
         const lastMsg = body.messages[body.messages.length - 1];
         const hasToolResult = lastMsg?.role === "tool";
         const systemText = body.messages
@@ -800,6 +890,8 @@ describe("pi-durable agent runner with magpie-gateway", () => {
     let callbackAttempts = 0;
     let receivedAuth = "";
     let receivedBody: unknown;
+    let keepaliveStartedFor: { readonly jobId: number; readonly attempt: number } | undefined;
+    let keepaliveStopped = 0;
 
     const fakeFetch: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -826,6 +918,15 @@ describe("pi-durable agent runner with magpie-gateway", () => {
       const exitCode = await runTaskCommand(payloadPath, {
         fetchImpl: fakeFetch,
         callbackRetryOptions: { maxAttempts: 3, baseDelayMs: 5, maxDelayMs: 10 },
+        startSpriteTaskKeepalive: async ({ jobId, attempt }) => {
+          keepaliveStartedFor = { jobId, attempt };
+          return {
+            taskName: `pi-bot-job-${jobId}-${attempt}`,
+            async stop() {
+              keepaliveStopped += 1;
+            },
+          };
+        },
         executeTask: async () => {
           tokenVisibleDuringExecute = process.env.PI_BOT_CALLBACK_TOKEN;
           runningStateDuringExec = JSON.parse(
@@ -849,6 +950,8 @@ describe("pi-durable agent runner with magpie-gateway", () => {
       expect(tokenVisibleDuringExecute).toBeUndefined();
       expect(revokeCount).toBe(1);
       expect(callbackAttempts).toBe(2);
+      expect(keepaliveStartedFor).toEqual({ jobId: 42, attempt: 2 });
+      expect(keepaliveStopped).toBe(1);
       expect(receivedAuth).toBe("Bearer cb-one-time-secret");
       expect(receivedBody).toEqual({
         jobId: 42,
@@ -1318,6 +1421,144 @@ describe("pi-durable agent runner with magpie-gateway", () => {
       expect(result.response).toContain("TOKEN=ghs_refreshed_1|ghs_refreshed_1");
       expect(result.published?.branchName).toBe("pi-bot/issue-1");
       expect(refreshCalls).toEqual(["Bearer callback-token"]);
+    } finally {
+      await fs.rm(fixture.tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles github_request_token_permissions denials and updates bash GITHUB_TOKEN on approval without leaking the token", async () => {
+    const fixture = await createRepoFixture("pi-bot-perm-tool-");
+    const requestedPayloads: Array<Record<string, unknown>> = [];
+    let firstPermResultText = "";
+    let secondPermResultText = "";
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "http://127.0.0.1:9999/internal/request-github-token-permissions") {
+        const body = JSON.parse(String(init?.body)) as {
+          permissions: Record<string, string>;
+          reason: string;
+        };
+        requestedPayloads.push(body);
+        if (body.permissions.actions === "write") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              approved: false,
+              reason: "User did not authorize actions:write",
+              hint: "Ask user to reply with `agree to appeal` or `授权`.",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            approved: true,
+            via: "programmatic",
+            token: "ghs_escalated_secret_123",
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+            permissions: {
+              contents: "write",
+              pull_requests: "write",
+              issues: "write",
+              metadata: "read",
+            },
+            reason: "Programmatic approval matched (授权)",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    try {
+      const result = await executeAgentTask(
+        {
+          outputPath: path.join(fixture.tmpDir, "out.json"),
+          sessionPath: fixture.sessionPath,
+          repoDir: fixture.repoDir,
+          gatewayBaseUrl: "http://127.0.0.1:0",
+          remoteUrl: fixture.remoteRepo,
+          owner: "acme",
+          repo: "app",
+          baseSha: fixture.headSha,
+          targetSha: fixture.headSha,
+          targetBranch: "main",
+          defaultBranch: "main",
+          allowedPublishBranch: "pi-bot/issue-1",
+          deliveryId: "del-perm-tool-1",
+          issueNumber: 1,
+          isPullRequest: false,
+          isForkPr: false,
+          requestId: "req-perm-tool",
+          prompt: "Escalate permissions",
+          timeoutSeconds: 30,
+          idleTimeoutSeconds: 30,
+          maxRuntimeSeconds: 0,
+          githubTokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          githubTokenPermissions: {
+            contents: "write",
+            pull_requests: "write",
+            issues: "read",
+            metadata: "read",
+          },
+          autoPublish: "none",
+          gateway: {
+            baseUrl: gatewayBaseUrl,
+            api: "openai-completions",
+            providerId: "magpie-gateway",
+            modelId: "perm-escalation-model",
+          },
+          magpieDir: path.join(fixture.tmpDir, "missing-magpie"),
+          magpieMcpEnabled: false,
+        },
+        {
+          magpieGatewayKey: "sk-magpie-key-test",
+          githubToken: "ghs_initial_1",
+          githubTokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          requestGithubTokenPermissions: async (input) => {
+            const resp = await fakeFetch(
+              "http://127.0.0.1:9999/internal/request-github-token-permissions",
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  jobId: 1,
+                  attempt: 1,
+                  deliveryId: "del-perm-tool-1",
+                  ...input,
+                }),
+              },
+            );
+            const parsed = (await resp.json()) as Awaited<
+              ReturnType<typeof import("../src/runner/cli.js").requestGithubTokenPermissions>
+            >;
+            if (input.permissions.actions === "write") {
+              firstPermResultText = JSON.stringify(parsed);
+            } else {
+              secondPermResultText = JSON.stringify(parsed);
+            }
+            return parsed;
+          },
+          railpackOutDir: fixture.railpackOutDir,
+          fetchImpl: fakeFetch,
+        },
+      );
+
+      expect(result.success).toBe(true);
+      expect(requestedPayloads).toHaveLength(2);
+      expect(firstPermResultText).toContain('"approved":false');
+      expect(secondPermResultText).toContain('"approved":true');
+      // Verify bash sees the newly granted token
+      expect(result.response).toContain("ESCALATED=ghs_escalated_secret_123|ghs_escalated_secret_123");
+      // Verify the tool result passed back to the model never exposed the secret token string
+      const modelToolMsgs = seenRequests
+        .at(-1)!
+        .messages.filter((m) => m.role === "tool")
+        .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)));
+      expect(modelToolMsgs[1]).toContain('"approved": true');
+      expect(modelToolMsgs[1]).not.toContain("ghs_escalated_secret_123");
     } finally {
       await fs.rm(fixture.tmpDir, { recursive: true, force: true });
     }

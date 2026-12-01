@@ -8,6 +8,8 @@ import type {
   BootstrapRailpackPayload,
   MaterializePayload,
   RefreshGithubTokenRequestPayload,
+  RequestGithubTokenPermissionsPayload,
+  RequestGithubTokenPermissionsResponsePayload,
   RunnerCallbackConfig,
   RunnerRunningState,
   RunnerTaskPayload,
@@ -17,6 +19,10 @@ import type {
 import { executeAgentTask } from "./agent.js";
 import { cloneBaseRepo } from "./git-workspace.js";
 import { runRailpackBootstrap } from "./railpack.js";
+import {
+  startSpriteTaskKeepalive,
+  type SpriteTaskKeepalive,
+} from "./sprite-task.js";
 
 async function readJsonFile<T>(filePath: string): Promise<T> {
   const raw = await fsp.readFile(filePath, "utf8");
@@ -166,11 +172,86 @@ export async function requestGithubTokenRefresh(
   }
 }
 
+export async function requestGithubTokenPermissions(
+  permissionRequestUrl: string,
+  callbackToken: string,
+  payload: RequestGithubTokenPermissionsPayload,
+  options?: {
+    readonly fetchImpl?: typeof fetch;
+  },
+): Promise<RequestGithubTokenPermissionsResponsePayload> {
+  const defaultHint =
+    "Ask an authorized user in this thread to reply with `agree to appeal` or `授权` and retry in a follow-up turn.";
+  try {
+    const resp = await fetchWithRetry(
+      permissionRequestUrl,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(callbackToken ? { Authorization: `Bearer ${callbackToken}` } : {}),
+        },
+        body: JSON.stringify(payload),
+      },
+      {
+        retryUnsafe: true,
+        maxAttempts: 3,
+        baseDelayMs: 1_000,
+        maxDelayMs: 5_000,
+        timeoutMs: 30_000,
+        ...(options?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      },
+    );
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => "");
+      return {
+        ok: true,
+        approved: false,
+        reason: `Control plane rejected permission request (HTTP ${resp.status}): ${redactSensitiveText(body).slice(0, 200)}`,
+        hint: defaultHint,
+      };
+    }
+    const json = (await resp.json()) as Partial<RequestGithubTokenPermissionsResponsePayload>;
+    if (json && json.ok === true && json.approved === true && json.permissions) {
+      return json as RequestGithubTokenPermissionsResponsePayload;
+    }
+    if (json && json.ok === true && json.approved === false) {
+      return {
+        ok: true,
+        approved: false,
+        reason:
+          typeof json.reason === "string" && json.reason.trim().length > 0
+            ? json.reason
+            : "Permission request was denied.",
+        hint:
+          typeof json.hint === "string" && json.hint.trim().length > 0
+            ? json.hint
+            : defaultHint,
+      };
+    }
+    return {
+      ok: true,
+      approved: false,
+      reason: "Control plane returned an invalid permission response payload.",
+      hint: defaultHint,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: true,
+      approved: false,
+      reason: `Token permission request error: ${redactSensitiveText(message).slice(0, 200)}`,
+      hint: defaultHint,
+    };
+  }
+}
+
 export async function runTaskCommand(
   payloadPath: string,
   deps?: {
     readonly fetchImpl?: typeof fetch;
     readonly executeTask?: typeof executeAgentTask;
+    readonly startSpriteTaskKeepalive?: typeof startSpriteTaskKeepalive;
     readonly callbackRetryOptions?: {
       readonly maxAttempts?: number;
       readonly baseDelayMs?: number;
@@ -191,6 +272,7 @@ export async function runTaskCommand(
   const runAgent = deps?.executeTask ?? executeAgentTask;
   const issuedTokens = new Set<string>();
   if (githubToken) issuedTokens.add(githubToken);
+  let keepalive: SpriteTaskKeepalive | null = null;
   let exitCode = 1;
   let runningState: RunnerRunningState | undefined;
   let lastProgressAtIso = new Date().toISOString();
@@ -244,7 +326,47 @@ export async function runTaskCommand(
         }
       : undefined;
 
+  const requestTokenPermissions =
+    callback?.tokenPermissionRequestUrl && callbackToken
+      ? async (input: {
+          readonly permissions: RequestGithubTokenPermissionsPayload["permissions"];
+          readonly reason: string;
+        }): Promise<RequestGithubTokenPermissionsResponsePayload> => {
+          const res = await requestGithubTokenPermissions(
+            callback.tokenPermissionRequestUrl!,
+            callbackToken,
+            {
+              jobId: callback.jobId,
+              attempt: callback.attempt,
+              deliveryId: payload.deliveryId,
+              permissions: input.permissions,
+              reason: input.reason,
+            },
+            { ...(deps?.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}) },
+          );
+          if (res.approved && res.token) {
+            issuedTokens.add(res.token);
+          }
+          return res;
+        }
+      : undefined;
+
   try {
+    if (callback) {
+      const startKeepalive = deps?.startSpriteTaskKeepalive ?? startSpriteTaskKeepalive;
+      keepalive = await startKeepalive({
+        jobId: callback.jobId,
+        attempt: callback.attempt,
+      }).catch((error: unknown) => {
+        console.error(
+          `[pi-bot-runner] Sprite keepalive start failed for jobId=${callback.jobId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+        return null;
+      });
+    }
+
     const result = await runAgent(payload, {
       magpieGatewayKey: apiKey,
       ...(githubToken ? { githubToken } : {}),
@@ -252,6 +374,9 @@ export async function runTaskCommand(
         ? { githubTokenExpiresAt: payload.githubTokenExpiresAt }
         : {}),
       ...(refreshGithubToken ? { refreshGithubToken } : {}),
+      ...(requestTokenPermissions
+        ? { requestGithubTokenPermissions: requestTokenPermissions }
+        : {}),
       onProgress: reportProgress,
       ...(deps?.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
     });
@@ -302,6 +427,7 @@ export async function runTaskCommand(
       } finally {
         progressStopped = true;
         await progressWriteInFlight;
+        await keepalive?.stop().catch(() => undefined);
         await fsp.rm(runningStatePath, { force: true }).catch(() => undefined);
       }
     }

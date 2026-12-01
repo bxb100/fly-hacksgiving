@@ -19,15 +19,18 @@ import {
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
-import { bool, obj, opt, type Schema, str, unsafe } from "@earendil-works/pi-schema";
+import { bool, map, obj, oneOf, opt, type Schema, str, unsafe } from "@earendil-works/pi-schema";
 
 import { MagpieRemoteClient } from "../shared/magpie-client.js";
-import type {
-  GitIdentity,
-  PublishOutcome,
-  RunnerTaskPayload,
-  RunnerTaskResult,
-  SteerMessagePayload,
+import {
+  type GitHubPermissionLevel,
+  type GitIdentity,
+  parseGithubPermissionsMap,
+  type PublishOutcome,
+  type RequestGithubTokenPermissionsResponsePayload,
+  type RunnerTaskPayload,
+  type RunnerTaskResult,
+  type SteerMessagePayload,
 } from "../shared/protocol.js";
 import { loadContextFiles, loadMagpieContext } from "./context-files.js";
 import {
@@ -211,6 +214,10 @@ export class GithubTokenManager {
     });
     this.inFlightRefresh = inFlight;
     return await inFlight;
+  }
+
+  updateToken(token: string, expiresAt?: string): void {
+    this.applyToken(token, expiresAt);
   }
 
   private applyToken(token: string, expiresAt?: string): void {
@@ -595,6 +602,10 @@ export async function executeAgentTask(
     readonly githubToken?: string;
     readonly githubTokenExpiresAt?: string;
     readonly refreshGithubToken?: () => Promise<GithubTokenRefreshResult | null>;
+    readonly requestGithubTokenPermissions?: (input: {
+      readonly permissions: Readonly<Record<string, GitHubPermissionLevel>>;
+      readonly reason: string;
+    }) => Promise<RequestGithubTokenPermissionsResponsePayload>;
     readonly onProgress?: (progressAtIso: string) => void;
     readonly tokenRefreshMarginMs?: number;
     readonly progressPollIntervalMs?: number;
@@ -697,6 +708,11 @@ export async function executeAgentTask(
 
   let currentBaselineSha = payload.targetSha;
   let latestPublished: PublishOutcome | undefined;
+  let currentPermissions: Readonly<Record<string, GitHubPermissionLevel>> =
+    payload.githubTokenPermissions ??
+    (payload.isForkPr || payload.allowedPublishBranch === null
+      ? { contents: "read", pull_requests: "read", issues: "read", metadata: "read" }
+      : { contents: "write", pull_requests: "write", issues: "read", metadata: "read" });
   const reports: string[] = [];
 
   async function publishViaGitAndConnector(params: {
@@ -871,9 +887,100 @@ export async function executeAgentTask(
     },
   });
 
+  const requestPermissionsTool = defineTool({
+    name: "github_request_token_permissions",
+    description:
+      "Request elevated GitHub App repository permissions (e.g. {\"issues\": \"write\"}) for the current task's GITHUB_TOKEN / GH_TOKEN. Requires explicit user approval (`agree to appeal` / `授权`) or decision-model authorization; if denied, explain why to the user and ask them to reply with `agree to appeal` or `授权`.",
+    parameters: obj({
+      permissions: map(oneOf(["read", "write"] as const), {
+        description:
+          'Map of GitHub App repository permission scopes to access level ("read" or "write"), e.g. {"issues": "write"}',
+      }),
+      reason: str({
+        description:
+          "Clear explanation of why these elevated permissions are needed and what specific GitHub action will be performed",
+      }),
+    }),
+    replay: "unsafe",
+    execute: async (args) => {
+      const normalized = parseGithubPermissionsMap(args.permissions);
+      const reason = typeof args.reason === "string" ? args.reason.trim() : "";
+      if (!normalized || reason.length === 0) {
+        return {
+          isError: true,
+          output: [
+            {
+              type: "text",
+              text: "Invalid permission request: provide a non-empty permissions map (values 'read' or 'write') and a non-empty reason.",
+            },
+          ],
+        };
+      }
+      if (!options.requestGithubTokenPermissions) {
+        return {
+          isError: true,
+          output: [
+            {
+              type: "text",
+              text: "Elevated GitHub token permission requests are unavailable because the control-plane callback URL is not configured for this run.",
+            },
+          ],
+        };
+      }
+
+      const res = await options.requestGithubTokenPermissions({
+        permissions: normalized,
+        reason,
+      });
+
+      if (res.approved) {
+        if (res.token) {
+          tokenManager.updateToken(res.token, res.expiresAt);
+        }
+        currentPermissions = { ...res.permissions };
+        return {
+          output: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  approved: true,
+                  via: res.via,
+                  permissions: res.permissions,
+                  ...(res.expiresAt ? { expiresAt: res.expiresAt } : {}),
+                  ...(res.reason ? { reason: res.reason } : {}),
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
+      return {
+        isError: true,
+        output: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                approved: false,
+                reason: res.reason,
+                hint: res.hint,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  });
+
   const builtinExtension = defineExtension({
     name: "pi-bot",
-    tools: [githubApiTool, publishTool, ...mcpTools],
+    tools: [githubApiTool, publishTool, requestPermissionsTool, ...mcpTools],
     sections: [
       section("preamble", () =>
         [
@@ -882,6 +989,7 @@ export async function executeAgentTask(
           payload.isForkPr || payload.allowedPublishBranch === null
             ? "A short-lived read-only repository GitHub token (`GITHUB_TOKEN` / `GH_TOKEN`) is available in `bash` for `git fetch`/`pull` and `gh`; pushing is disabled on this fork PR."
             : `A short-lived repository-scoped GitHub token (\`GITHUB_TOKEN\` / \`GH_TOKEN\`) is available in \`bash\` for \`git\` (\`fetch\`/\`pull\`/\`push\`) and \`gh\`. Only push to \`${payload.allowedPublishBranch}\` or a direct stacked child \`${payload.allowedPublishBranch}-<name>\` (its PR base must be \`${payload.allowedPublishBranch}\`), and NEVER push to \`${payload.defaultBranch}\`.`,
+          `Current task token permissions: \`${JSON.stringify(currentPermissions)}\`. If a \`gh\` or GitHub operation requires broader repository permissions (for example \`issues: write\`), call \`github_request_token_permissions\` with the exact minimal scopes and reason. If the request is denied, explain the needed scopes/reason to the user and ask them to reply with \`agree to appeal\` or \`授权\`.`,
           "Use `github_connector_api` for GitHub REST API reads via the Sprites GitHub Connector and `github_publish_changes` to commit, push, and open/update PRs.",
           "Inspect files with `read`, make precise edits with `edit` or `write`, and verify changes with `bash`.",
         ].join("\n"),

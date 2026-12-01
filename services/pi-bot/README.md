@@ -4,7 +4,7 @@ GitHub App bot service deployed on Fly.io that orchestrates **Fly Sprites**, **G
 
 ## Architecture
 
-1. **Control Plane (`src/server/`)**: Receives signed GitHub App webhooks, applies programmatic authorization (`repo owner`, `.github/magpie.yaml` `allow_users`, associations) and `/pi` fast-path vs slow-path triage (`POST /v1/systemone` for TypeSafe System One `jev` with Companion Noul + Choice, or `POST /v1/chat/completions` / `POST /v1/responses` with `json_schema` for OpenAI-compatible models), debounces (`2.5s`) and merges consecutive requests, dispatches work asynchronously to detachable Sprite sessions with per-attempt `POST /internal/task-complete` callback wakeups (safe with Fly `auto_stop_machines = "stop"`), supports cross-restart in-flight `rerun` or `steer` injection, maintains a per-repository serialized SQLite job queue and per-Issue/PR `pi-durable` SQLite files on `/data`, mints short-lived single-repo GitHub installation tokens via `@octokit/auth-app`, reconciles missed callbacks, and posts comments/reactions.
+1. **Control Plane (`src/server/`)**: Receives signed GitHub App webhooks, applies programmatic authorization (`repo owner`, `.github/magpie.yaml` `allow_users`, associations) and `/pi` / approval fast-path vs slow-path `decision` evaluation (`POST /v1/systemone` for TypeSafe System One `jev` with Companion Noul + Choice, or `POST /v1/chat/completions` / `POST /v1/responses` with `json_schema` for OpenAI-compatible models), debounces (`2.5s`) and merges consecutive requests, dispatches work asynchronously to detachable Sprite sessions with per-attempt `POST /internal/task-complete` callback wakeups and a runner-side Tasks API keepalive hold (safe with Fly `auto_stop_machines = "stop"`), supports cross-restart in-flight `rerun` or `steer` injection, maintains a per-repository serialized SQLite job queue and per-Issue/PR `pi-durable` SQLite files on `/data`, mints short-lived single-repo GitHub installation tokens via `@octokit/auth-app` (with task-scoped escalation via `POST /internal/request-github-token-permissions`), reconciles missed callbacks, and posts comments/reactions.
 2. **Sprite Runtime (`src/runner/`, bundled to `dist/runner.mjs`)**: Runs inside each repository's Fly Sprite microVM:
     - Clones, syncs, and pushes via native `git` using transient, single-repo short-lived `GITHUB_TOKEN` credentials (never persisted to `.git/config` or checkpoints), while using `SPRITES_GITHUB_GATEWAY_URL` for REST API reads, branch protection checks, and PR creation.
     - For PR conversations, publishes to the PR head branch or a direct stacked child `<head>-<name>`; a stacked child PR targets the head branch, the default branch is never a publish target, and the end-of-run auto-publish fallback is skipped when the worktree is on a different branch (for example, after `gh stack` checks out a child).
@@ -20,18 +20,18 @@ model: claude-sonnet-4-6
 allow_users:
   - alice
   - 123456
+decision:
+  # Option A: TypeSafe System One (POST /v1/systemone)
+  api: system-one
+  model: jev/system-one
+  noul_threshold: 0.5
+  min_confidence: 0.6
+  # Option B: OpenAI-compatible (POST /v1/chat/completions or /v1/responses)
+  # api: openai-responses
+  # model: gpt-5-mini
 reply:
   debounce_ms: 2500
   in_flight_mode: rerun # or "steer"
-  triage:
-    # Option A: TypeSafe System One (POST /v1/systemone)
-    api: system-one
-    model: jev/system-one
-    noul_threshold: 0.5
-    min_confidence: 0.6
-    # Option B: OpenAI-compatible (POST /v1/chat/completions or /v1/responses)
-    # api: openai-responses
-    # model: gpt-5-mini
 ```
 
 ## Development & Verification

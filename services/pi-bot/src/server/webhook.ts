@@ -1,14 +1,18 @@
 import http from "node:http";
 
 import {
-  inferTriageApi,
   MAGPIE_CONFIG_PATH,
   type MagpieRepoConfig,
   parseMagpieYaml,
-  resolveGatewayToken,
 } from "../shared/magpie-config.js";
+import { parseGithubPermissionsMap } from "../shared/protocol.js";
 import { extractMentionPrompt, isAuthorizedAuthor } from "../shared/triggers.js";
 import type { ControlDb, MentionJobPayload } from "./db.js";
+import {
+  classifyMessageSlowPath,
+  findProgrammaticPermissionApproval,
+  resolveRepoDecisionConfig,
+} from "./decision.js";
 import type { BotEnv } from "./env.js";
 import {
   type GitHubAppClient,
@@ -20,7 +24,6 @@ import type {
   ExplicitRequestDispatchResult,
   JobOrchestrator,
 } from "./orchestrator.js";
-import { classifyMessageSlowPath } from "./triage.js";
 
 interface WebhookUser {
   readonly id?: number;
@@ -596,6 +599,73 @@ export function createWebhookServer(deps: {
       return;
     }
 
+    if (method === "POST" && urlPath === "/internal/request-github-token-permissions") {
+      let rawBody: Buffer;
+      try {
+        rawBody = await readRequestBody(req);
+      } catch {
+        writeJson(res, 413, { error: "Payload too large" });
+        return;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody.toString("utf8"));
+      } catch {
+        writeJson(res, 400, { error: "Invalid JSON payload" });
+        return;
+      }
+
+      const body = parsed as Record<string, unknown> | null;
+      const permissions = body ? parseGithubPermissionsMap(body.permissions) : null;
+      const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+      if (
+        !body ||
+        typeof body.jobId !== "number" ||
+        !Number.isInteger(body.jobId) ||
+        typeof body.attempt !== "number" ||
+        !Number.isInteger(body.attempt) ||
+        typeof body.deliveryId !== "string" ||
+        body.deliveryId.length === 0 ||
+        !permissions ||
+        reason.length === 0 ||
+        reason.length > 2000
+      ) {
+        writeJson(res, 400, { error: "Invalid token permission request payload" });
+        return;
+      }
+
+      const authHeader = req.headers.authorization;
+      const authStr = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+      const bearerMatch = authStr?.match(/^Bearer\s+(.+)$/i);
+      const bearerToken = bearerMatch?.[1]?.trim();
+
+      const result = await deps.orchestrator.handleRequestGithubTokenPermissions(
+        {
+          jobId: body.jobId,
+          attempt: body.attempt,
+          deliveryId: body.deliveryId,
+          permissions,
+          reason,
+        },
+        bearerToken,
+      );
+
+      if (!result.ok) {
+        log(
+          `[pi-bot] token permission request rejected: status=${result.statusCode} jobId=${body.jobId} attempt=${body.attempt} reason=${result.error}`,
+        );
+        writeJson(res, result.statusCode, { error: result.error });
+        return;
+      }
+
+      log(
+        `[pi-bot] token permission request handled: jobId=${body.jobId} attempt=${body.attempt} approved=${result.approved}${result.approved ? ` via=${result.via}` : ""}`,
+      );
+      writeJson(res, 200, result);
+      return;
+    }
+
     if (method === "POST" && urlPath === "/webhook") {
       let rawBody: Buffer;
       try {
@@ -834,34 +904,68 @@ export function createWebhookServer(deps: {
         return;
       }
 
-      // 9. Programmatic policy step 4: if no slow-path classifier is configured or enabled, default ignore.
-      const triageEnabled = repoConfig?.reply?.triage?.enabled ?? deps.env.triageEnabled;
-      const triageModel = repoConfig?.reply?.triage?.model ?? deps.env.triageModel;
-      const triageApi = repoConfig?.reply?.triage?.api ?? deps.env.triageApi;
-      const triageUrl =
-        repoConfig?.reply?.triage?.url ??
-        repoConfig?.gateway?.url ??
-        deps.env.magpieGatewayUrl;
-      const triageToken =
-        repoConfig?.reply?.triage?.token ??
-        (repoConfig
-          ? resolveGatewayToken(repoConfig, { MAGPIE_GATEWAY_KEY: deps.env.magpieGatewayKey })
-          : deps.env.magpieGatewayKey);
-      const triageTimeoutMs =
-        repoConfig?.reply?.triage?.timeoutMs ?? deps.env.triageTimeoutMs;
-      const minConfidence = repoConfig?.reply?.triage?.minConfidence;
-      const minProbability = repoConfig?.reply?.triage?.minProbability;
-      const noulThreshold = repoConfig?.reply?.triage?.noulThreshold;
+      // 8b. Programmatic policy fast path for explicit permission approval replies (`agree to appeal` / `授权`).
+      const approvalMatch = findProgrammaticPermissionApproval([
+        { actor: msg.actor, body: msg.rawBody },
+      ]);
+      if (approvalMatch.approved) {
+        const hasQueuedIssueJob =
+          deps.db.findQueuedMentionJobForIssue(msg.repo.full_name, msg.issueNumber) !==
+          undefined;
+        if (
+          !hasQueuedIssueJob &&
+          deps.db.countQueuedForRepo(msg.repo.full_name) >= deps.env.queueMaxPerRepo
+        ) {
+          log(
+            `[pi-bot] webhook rejected: status=429 event=${eventLabel} delivery=${deliveryId} target=${targetLabel} reason=queue_limit_reached`,
+          );
+          writeJson(res, 429, { error: "Repository job queue limit reached" });
+          return;
+        }
 
-      if (!triageEnabled || !triageModel || !triageToken) {
+        const baseJob = messageToJobPayload(
+          msg,
+          msg.rawBody.trim() ||
+            "User explicitly approved elevated permissions for this thread.",
+          false,
+        );
+        const eyesReactionId = await addEyesBestEffort(
+          baseJob,
+          eventLabel,
+          deliveryId,
+          targetLabel,
+        );
+        const jobToDispatch: MentionJobPayload =
+          eyesReactionId !== undefined ? { ...baseJob, eyesReactionId } : baseJob;
+        const dispatch = await dispatchExplicit(jobToDispatch, repoConfig, msg.rawBody);
         log(
-          `[pi-bot] webhook ignored: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} reason=triage_unconfigured_or_disabled`,
+          `[pi-bot] webhook permission_approval explicit_request: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} actor=${msg.actor} phrase=${JSON.stringify(approvalMatch.matchedPhrase ?? "")} enqueued=${dispatch.enqueued} merged=${dispatch.merged} steered=${dispatch.steered} jobId=${dispatch.jobId ?? "none"} eyesReactionId=${eyesReactionId ?? "none"}`,
+        );
+        writeJson(res, 202, {
+          accepted: true,
+          enqueued: dispatch.enqueued,
+          merged: dispatch.merged,
+          steered: dispatch.steered,
+          jobId: dispatch.jobId,
+          permissionApprovalFastPath: true,
+        });
+        return;
+      }
+
+      // 9. Programmatic policy step 4: if no slow-path decision classifier is configured or enabled, default ignore.
+      const decisionConfig = resolveRepoDecisionConfig(
+        repoConfig,
+        deps.env,
+        deps.fetchImpl,
+      );
+
+      if (!decisionConfig) {
+        log(
+          `[pi-bot] webhook ignored: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} reason=decision_unconfigured_or_disabled`,
         );
         writeJson(res, 200, { ignored: true });
         return;
       }
-
-      const resolvedTriageApi = triageApi ?? inferTriageApi(triageModel);
 
       // 10. Slow path classification (async after returning 202 to avoid webhook timeout).
       const triagePromise = (async () => {
@@ -899,28 +1003,6 @@ export function createWebhookServer(deps: {
                 .catch(() => [])
             : [];
 
-        const triageConfig =
-          resolvedTriageApi === "system-one"
-            ? {
-                api: "system-one" as const,
-                gatewayUrl: triageUrl,
-                token: triageToken,
-                model: triageModel,
-                timeoutMs: triageTimeoutMs,
-                ...(minConfidence !== undefined ? { minConfidence } : {}),
-                ...(minProbability !== undefined ? { minProbability } : {}),
-                ...(noulThreshold !== undefined ? { noulThreshold } : {}),
-                ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
-              }
-            : {
-                api: resolvedTriageApi,
-                gatewayUrl: triageUrl,
-                token: triageToken,
-                model: triageModel,
-                timeoutMs: triageTimeoutMs,
-                ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
-              };
-
         const triageResult = await classify(
           {
             repoFullName: msg.repo.full_name,
@@ -937,7 +1019,7 @@ export function createWebhookServer(deps: {
             ...(recentComments.length > 0 ? { recentComments } : {}),
             ...(recentCandidates.length > 0 ? { recentCandidates } : {}),
           },
-          triageConfig,
+          decisionConfig,
         );
 
         const scoreSummary = `choice=${triageResult.rawChoice ?? triageResult.level} conf=${triageResult.confidence !== undefined ? triageResult.confidence.toFixed(3) : "none"} prob=${triageResult.probability !== undefined ? triageResult.probability.toFixed(3) : "none"} noul=${triageResult.noulProbability !== undefined ? triageResult.noulProbability.toFixed(3) : "none"}`;

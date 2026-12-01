@@ -29,6 +29,15 @@ model: claude-sonnet-4-6
 allow_users:
   - alice
   - 123456
+decision:
+  enabled: true
+  model: jev/system-one # or e.g. gpt-4o-mini / gpt-5-mini
+  api: system-one       # system-one | openai-completions | openai-responses
+  timeout_ms: 15000
+  # System One (api: system-one) calibrated routing thresholds only:
+  noul_threshold: 0.5
+  min_confidence: 0.6
+  min_probability: 0.7
 reply:
   debounce_ms: 2500
   in_flight_mode: rerun # or "steer"
@@ -36,15 +45,6 @@ reply:
     explicit_trigger_only: false
     same_actor_only: false
     max_steers_per_turn: 3
-  triage:
-    enabled: true
-    model: jev/system-one # or e.g. gpt-4o-mini / gpt-5-mini
-    api: system-one       # system-one | openai-completions | openai-responses
-    timeout_ms: 15000
-    # System One (api: system-one) calibrated routing thresholds only:
-    noul_threshold: 0.5
-    min_confidence: 0.6
-    min_probability: 0.7
 sync:
   interval_minutes: 3
   library_etag: "\"abc123...\""
@@ -59,25 +59,24 @@ sync:
     1. Checks repository owner, `.github/magpie.yaml` `allow_users` (GitHub logins or numeric user IDs), `BOT_ALLOWED_USERS`, and `BOT_ALLOWED_ASSOCIATIONS`. Unauthorized authors are ignored immediately.
     2. Messages matching `BOT_TRIGGER` (default `/pi`) are classified immediately as `explicit_request` (fast path).
     3. Non-trigger messages on threads never handled by `/pi` are ignored by default.
-    4. Non-trigger messages on previously `/pi`-handled threads run through slow-path triage (if a triage model is configured) returning `ignore` (drop), `candidate` (buffered silently as context for the next explicit request), or `explicit_request` (triggers a turn). If no triage model is configured or triage fails, messages default to `ignore`.
+    4. Non-trigger messages on previously `/pi`-handled threads matching an explicit permission approval (`agree to appeal` or `授权`) are promoted to `explicit_request` via the programmatic fast path; all other non-trigger messages run through slow-path decision triage (if a `decision` model is configured) returning `ignore` (drop), `candidate` (buffered silently as context for the next explicit request), or `explicit_request` (triggers a turn). If no `decision` model is configured or evaluation fails, messages default to `ignore`.
 
-- **Slow-Path Triage Protocols (TypeSafe System One vs OpenAI)**:
+- **Decision Protocols (TypeSafe System One vs OpenAI)**:
 
-    | Protocol (`reply.triage.api`) | Endpoint | Request Shape | Response & Routing |
+    | Protocol (`decision.api`) | Endpoint | Request Shape | Response & Routing |
     | :- | :- | :- | :- |
-    | `system-one` (inferred for `jev` / `system-one` models; [docs](https://docs.typesafe.ai/concepts/system-one)) | `POST /v1/systemone` | `{ model, state, questions }` evaluating Companion `noul` (`is_bot_relevant`) + `choice` (`message_level`) in parallel | Parses `{ model, answers, usage }`; gates on `noul_threshold` (default `0.5`), `min_confidence`, and `min_probability` |
-    | `openai-completions` | `POST /v1/chat/completions` | `{ model, messages, response_format: { type: "json_schema", ... } }` (falls back once to `json_object` on HTTP 400) | Parses `choices[0].message.content` JSON `{ level, reason }` |
-    | `openai-responses` | `POST /v1/responses` | `{ model, instructions, input, text: { format: { type: "json_schema", ... } } }` | Parses `output_text` / `output[].content[].text` JSON `{ level, reason }` |
+    | `system-one` (inferred for `jev` / `system-one` models; [docs](https://docs.typesafe.ai/concepts/system-one)) | `POST /v1/systemone` | `{ model, state, questions }` evaluating Companion `noul` + `choice` in parallel | Parses `{ model, answers, usage }`; gates on `noul_threshold` (default `0.5`), `min_confidence`, and `min_probability` |
+    | `openai-completions` | `POST /v1/chat/completions` | `{ model, messages, response_format: { type: "json_schema", ... } }` (falls back once to `json_object` on HTTP 400) | Parses `choices[0].message.content` JSON \`{ level |
+    | `openai-responses` | `POST /v1/responses` | `{ model, instructions, input, text: { format: { type: "json_schema", ... } } }` | Parses `output_text` / `output[].content[].text` JSON \`{ level |
 
-    Example OpenAI triage configuration (note: `noul_threshold`, `min_confidence`, and `min_probability` are rejected on OpenAI APIs):
+    Example OpenAI decision configuration (note: `noul_threshold`, `min_confidence`, and `min_probability` are rejected on OpenAI APIs):
 
     ```yaml
-    reply:
-      triage:
-        enabled: true
-        api: openai-responses # or openai-completions
-        model: gpt-5-mini
-        timeout_ms: 15000
+    decision:
+      enabled: true
+      api: openai-responses # or openai-completions
+      model: gpt-5-mini
+      timeout_ms: 15000
     ```
 
 - **Debounce & In-Flight Handling**:
@@ -124,7 +123,7 @@ Create a GitHub App with:
         - **Bootstrap (`materialize`)**: `contents: read`, `metadata: read`.
         - **Fork PR tasks**: `contents: read`, `pull_requests: read`, `issues: read`, `metadata: read`.
         - **Writable Issue/PR tasks**: `contents: write`, `pull_requests: write`, `issues: read`, `metadata: read`.
-    - The token is injected only as a transient environment variable (`GITHUB_TOKEN` / `GH_TOKEN` plus ephemeral `GIT_CONFIG_*` credential helper) for that single process, never written into `.git/config` or Sprite checkpoints. A runner approaching token expiry (or hitting a `401`) requests a replacement through `POST /internal/refresh-github-token`; every token minted for the attempt is revoked (`DELETE /installation/token`) in `finally`.
+    - The token is injected only as a transient environment variable (`GITHUB_TOKEN` / `GH_TOKEN` plus ephemeral `GIT_CONFIG_*` credential helper) for that single process, never written into `.git/config` or Sprite checkpoints. A runner approaching token expiry (or hitting a `401`) requests a replacement through `POST /internal/refresh-github-token`; when a task needs broader scopes (for example `issues: write`), the agent invokes `github_request_token_permissions`, which calls `POST /internal/request-github-token-permissions` (checked programmatically for `agree to appeal` / `授权` first, then via the `decision` model fail-closed to `deny`). Elevated permissions remain scoped to the current task (including mid-task refreshes), and every token minted for the attempt is revoked (`DELETE /installation/token`) in `finally`.
     - The GitHub App private key never leaves the control plane.
 2. **Fly Sprites GitHub Connector (`SPRITES_GITHUB_GATEWAY_URL`) for REST API & PR Operations**:
     - Authorize the **GitHub** connector in your Fly Sprites dashboard.
@@ -157,17 +156,17 @@ Create a GitHub App with:
 - `PI_BOT_LEASE_SECONDS` (default `900`): job lease window renewed via heartbeat every 30s.
 - `BOT_IDLE_TIMEOUT_SECONDS` (default `300`, falls back to legacy `BOT_TASK_TIMEOUT_SECONDS` when set): abort a runner after this many seconds without forward progress. Progress is derived from `pi.live` run turns, streamed generation content, tool output, and compactions; it is not a wall-clock task limit. The deployed `services/pi-bot/fly.toml` sets `1200` because the bash tool permits individual commands to run for up to 900 seconds, and a silent build/test step produces no incremental progress.
 - `BOT_MAX_RUNTIME_SECONDS` (default `0`, unlimited): optional hard wall-clock cap for a runner task.
-- `BOT_SPRITE_MAX_RUN_AFTER_DISCONNECT` (default `24h`, or `BOT_MAX_RUNTIME_SECONDS + 120s` when a max runtime is set): Fly Sprite `max_run_after_disconnect` value for detached runner sessions.
+- `BOT_SPRITE_MAX_RUN_AFTER_DISCONNECT` (default `24h`, or `BOT_MAX_RUNTIME_SECONDS + 120s` when a max runtime is set): Fly Sprite `max_run_after_disconnect` value for detached runner sessions. This does not prevent the Sprite from auto-pausing; `runner.mjs` separately registers a Tasks API hold on `/.sprite/api.sock` (`5m` expiry refreshed every 60 seconds) and releases it on exit.
 - `PI_BOT_QUEUE_MAX_PER_REPO` (default `10`): per-repository pending queue limit before returning HTTP `429`.
 - `PI_BOT_SESSION_MAX_BYTES` (default `67108864`): maximum `session.sqlite` size synced back from a Sprite.
 - `BOT_MAX_TURNS` (default `200`): `pi-durable` per-run turn limit.
 - `PI_BOT_DEBOUNCE_MS` (default `2500`): wake debounce window in milliseconds before running merged `explicit_request` messages.
 - `PI_BOT_IN_FLIGHT_MODE` (default `rerun`): fallback in-flight message mode (`rerun` or `steer`) when omitted from `.github/magpie.yaml`.
-- `PI_BOT_TRIAGE_ENABLED` (default `true`): enable/disable slow-path triage for previously `/pi`-handled threads.
-- `PI_BOT_TRIAGE_MODEL` (optional): default slow-path triage model (e.g. `jev/system-one` or `gpt-4o-mini`); when unset in both env and `.github/magpie.yaml`, non-trigger messages default to `ignore`.
-- `PI_BOT_TRIAGE_API` (optional): override inferred triage wire protocol (`system-one`, `openai-completions`, or `openai-responses`).
-- `PI_BOT_TRIAGE_TIMEOUT_MS` (default `15000`): slow-path triage HTTP timeout in milliseconds.
-- `PI_BOT_CALLBACK_URL` (optional, auto-derived as `https://${FLY_APP_NAME}.fly.dev` on Fly.io): public base URL posted to by Sprite runners (`POST /internal/task-complete`) to wake an auto-stopped `pi-bot` Machine when a detached session finishes, and (`POST /internal/refresh-github-token`) to refresh an expiring scoped GitHub token mid-task.
+- `PI_BOT_DECISION_ENABLED` (default `true`): enable/disable slow-path message classification and decision-model fallback for permission escalation.
+- `PI_BOT_DECISION_MODEL` (optional): default decision model (e.g. `jev/system-one` or `gpt-4o-mini`); when unset in both env and `.github/magpie.yaml`, non-trigger messages default to `ignore` and unapproved permission escalation requests are denied.
+- `PI_BOT_DECISION_API` (optional): override inferred decision wire protocol (`system-one`, `openai-completions`, or `openai-responses`).
+- `PI_BOT_DECISION_TIMEOUT_MS` (default `15000`): decision HTTP timeout in milliseconds.
+- `PI_BOT_CALLBACK_URL` (optional, auto-derived as `https://${FLY_APP_NAME}.fly.dev` on Fly.io): public base URL posted to by Sprite runners (`POST /internal/task-complete`) to wake an auto-stopped `pi-bot` Machine when a detached session finishes, (`POST /internal/refresh-github-token`) to refresh an expiring scoped GitHub token mid-task, and (`POST /internal/request-github-token-permissions`) to request task-scoped elevated GitHub token permissions.
 - `PI_BOT_EXEC_MODE` (default `async` when `PI_BOT_CALLBACK_URL` or `FLY_APP_NAME` is set, otherwise `sync`): Sprite dispatch mode (`async` uses detachable Sprite sessions so `auto_stop_machines = "stop"` never aborts active tasks; `sync` holds the exec connection open).
 - `PI_BOT_RECONCILE_INTERVAL_SECONDS` (default `60`): reconciliation interval for checking active/exited detached Sprite sessions and recovering missed callbacks.
 

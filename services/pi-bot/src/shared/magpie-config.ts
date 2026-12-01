@@ -7,7 +7,7 @@ export type MagpieApiKind =
 
 export type InFlightMode = "rerun" | "steer";
 
-export type TriageApiKind =
+export type DecisionApiKind =
   | "system-one"
   | "openai-completions"
   | "openai-responses";
@@ -18,9 +18,9 @@ export interface MagpieSteerRules {
   readonly maxSteersPerTurn?: number;
 }
 
-export interface MagpieTriageSection {
+export interface MagpieDecisionSection {
   readonly enabled?: boolean;
-  readonly api?: TriageApiKind;
+  readonly api?: DecisionApiKind;
   readonly model?: string;
   readonly url?: string;
   readonly token?: string;
@@ -34,7 +34,6 @@ export interface MagpieReplySection {
   readonly debounceMs?: number;
   readonly inFlightMode?: InFlightMode;
   readonly steerRules?: MagpieSteerRules;
-  readonly triage?: MagpieTriageSection;
 }
 
 export interface MagpieGatewaySection {
@@ -59,6 +58,7 @@ export interface MagpieRepoConfig {
   readonly gateway?: MagpieGatewaySection;
   readonly model: string;
   readonly allowUsers?: readonly string[];
+  readonly decision?: MagpieDecisionSection;
   readonly reply?: MagpieReplySection;
   readonly sync: MagpieSyncSection;
 }
@@ -78,8 +78,8 @@ export const DEFAULT_SYNC_INTERVAL_MINUTES = 3;
 export const DEFAULT_MAGPIE_GATEWAY_URL = "http://magpie-gateway.flycast";
 export const DEFAULT_DEBOUNCE_MS = 2500;
 export const DEFAULT_MAX_STEERS_PER_TURN = 3;
-export const DEFAULT_TRIAGE_TIMEOUT_MS = 15_000;
-export const DEFAULT_TRIAGE_NOUL_THRESHOLD = 0.5;
+export const DEFAULT_DECISION_TIMEOUT_MS = 15_000;
+export const DEFAULT_DECISION_NOUL_THRESHOLD = 0.5;
 
 /** Repository-relative path of the Magpie repository configuration file. */
 export const MAGPIE_CONFIG_PATH = ".github/magpie.yaml";
@@ -92,7 +92,7 @@ const VALID_APIS = new Set<MagpieApiKind>([
 
 const VALID_IN_FLIGHT_MODES = new Set<InFlightMode>(["rerun", "steer"]);
 
-const VALID_TRIAGE_APIS = new Set<TriageApiKind>([
+const VALID_DECISION_APIS = new Set<DecisionApiKind>([
   "system-one",
   "openai-completions",
   "openai-responses",
@@ -223,10 +223,90 @@ export function parseMagpieYaml(raw: string): MagpieRepoConfig {
     allowUsers = normalized;
   }
 
+  let decision: MagpieDecisionSection | undefined;
+  if (parsed.decision !== undefined) {
+    if (!isPlainRecord(parsed.decision)) {
+      throw new Error(`${MAGPIE_CONFIG_PATH} \`decision\` must be a mapping`);
+    }
+    const dec = parsed.decision;
+    let enabled: boolean | undefined;
+    if (dec.enabled !== undefined) {
+      if (typeof dec.enabled !== "boolean") {
+        throw new Error(`${MAGPIE_CONFIG_PATH} \`decision.enabled\` must be a boolean`);
+      }
+      enabled = dec.enabled;
+    }
+    let api: DecisionApiKind | undefined;
+    if (dec.api !== undefined) {
+      if (typeof dec.api !== "string" || !VALID_DECISION_APIS.has(dec.api.trim() as DecisionApiKind)) {
+        throw new Error(
+          `${MAGPIE_CONFIG_PATH} \`decision.api\` must be one of: ${Array.from(VALID_DECISION_APIS).join(", ")}`,
+        );
+      }
+      api = dec.api.trim() as DecisionApiKind;
+    }
+    const model =
+      typeof dec.model === "string" && dec.model.trim().length > 0 ? dec.model.trim() : undefined;
+    const url =
+      typeof dec.url === "string" && dec.url.trim().length > 0 ? dec.url.trim() : undefined;
+    const token =
+      typeof dec.token === "string" && dec.token.trim().length > 0 ? dec.token.trim() : undefined;
+    let timeoutMs: number | undefined;
+    if (dec.timeout_ms !== undefined) {
+      if (typeof dec.timeout_ms !== "number" || !Number.isFinite(dec.timeout_ms) || dec.timeout_ms <= 0) {
+        throw new Error(`${MAGPIE_CONFIG_PATH} \`decision.timeout_ms\` must be a positive number`);
+      }
+      timeoutMs = Math.round(dec.timeout_ms);
+    }
+    const minConfidence = parseUnitInterval(dec.min_confidence, "decision.min_confidence");
+    const minProbability = parseUnitInterval(dec.min_probability, "decision.min_probability");
+    const noulThreshold = parseUnitInterval(dec.noul_threshold, "decision.noul_threshold");
+
+    if (
+      (api === "openai-completions" || api === "openai-responses") &&
+      (minConfidence !== undefined ||
+        minProbability !== undefined ||
+        noulThreshold !== undefined)
+    ) {
+      throw new Error(
+        `${MAGPIE_CONFIG_PATH} \`decision.min_confidence\`, \`min_probability\`, and \`noul_threshold\` only apply to \`api: system-one\``,
+      );
+    }
+
+    if (
+      enabled !== undefined ||
+      api !== undefined ||
+      model !== undefined ||
+      url !== undefined ||
+      token !== undefined ||
+      timeoutMs !== undefined ||
+      minConfidence !== undefined ||
+      minProbability !== undefined ||
+      noulThreshold !== undefined
+    ) {
+      decision = {
+        ...(enabled !== undefined ? { enabled } : {}),
+        ...(api !== undefined ? { api } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(url !== undefined ? { url } : {}),
+        ...(token !== undefined ? { token } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(minConfidence !== undefined ? { minConfidence } : {}),
+        ...(minProbability !== undefined ? { minProbability } : {}),
+        ...(noulThreshold !== undefined ? { noulThreshold } : {}),
+      };
+    }
+  }
+
   let reply: MagpieReplySection | undefined;
   if (parsed.reply !== undefined) {
     if (!isPlainRecord(parsed.reply)) {
       throw new Error(`${MAGPIE_CONFIG_PATH} \`reply\` must be a mapping`);
+    }
+    if (parsed.reply.triage !== undefined) {
+      throw new Error(
+        `${MAGPIE_CONFIG_PATH} \`reply.triage\` is no longer supported; move it to top-level \`decision\``,
+      );
     }
 
     let debounceMs: number | undefined;
@@ -291,92 +371,15 @@ export function parseMagpieYaml(raw: string): MagpieRepoConfig {
       }
     }
 
-    let triage: MagpieTriageSection | undefined;
-    if (parsed.reply.triage !== undefined) {
-      if (!isPlainRecord(parsed.reply.triage)) {
-        throw new Error(`${MAGPIE_CONFIG_PATH} \`reply.triage\` must be a mapping`);
-      }
-      const tr = parsed.reply.triage;
-      let enabled: boolean | undefined;
-      if (tr.enabled !== undefined) {
-        if (typeof tr.enabled !== "boolean") {
-          throw new Error(`${MAGPIE_CONFIG_PATH} \`reply.triage.enabled\` must be a boolean`);
-        }
-        enabled = tr.enabled;
-      }
-      let api: TriageApiKind | undefined;
-      if (tr.api !== undefined) {
-        if (typeof tr.api !== "string" || !VALID_TRIAGE_APIS.has(tr.api.trim() as TriageApiKind)) {
-          throw new Error(
-            `${MAGPIE_CONFIG_PATH} \`reply.triage.api\` must be one of: ${Array.from(VALID_TRIAGE_APIS).join(", ")}`,
-          );
-        }
-        api = tr.api.trim() as TriageApiKind;
-      }
-      const model =
-        typeof tr.model === "string" && tr.model.trim().length > 0 ? tr.model.trim() : undefined;
-      const url =
-        typeof tr.url === "string" && tr.url.trim().length > 0 ? tr.url.trim() : undefined;
-      const token =
-        typeof tr.token === "string" && tr.token.trim().length > 0 ? tr.token.trim() : undefined;
-      let timeoutMs: number | undefined;
-      if (tr.timeout_ms !== undefined) {
-        if (typeof tr.timeout_ms !== "number" || !Number.isFinite(tr.timeout_ms) || tr.timeout_ms <= 0) {
-          throw new Error(`${MAGPIE_CONFIG_PATH} \`reply.triage.timeout_ms\` must be a positive number`);
-        }
-        timeoutMs = Math.round(tr.timeout_ms);
-      }
-      const minConfidence = parseUnitInterval(tr.min_confidence, "reply.triage.min_confidence");
-      const minProbability = parseUnitInterval(tr.min_probability, "reply.triage.min_probability");
-      const noulThreshold = parseUnitInterval(tr.noul_threshold, "reply.triage.noul_threshold");
-
-      if (
-        (api === "openai-completions" || api === "openai-responses") &&
-        (minConfidence !== undefined ||
-          minProbability !== undefined ||
-          noulThreshold !== undefined)
-      ) {
-        throw new Error(
-          `${MAGPIE_CONFIG_PATH} \`reply.triage.min_confidence\`, \`min_probability\`, and \`noul_threshold\` only apply to \`api: system-one\``,
-        );
-      }
-
-      if (
-        enabled !== undefined ||
-        api !== undefined ||
-        model !== undefined ||
-        url !== undefined ||
-        token !== undefined ||
-        timeoutMs !== undefined ||
-        minConfidence !== undefined ||
-        minProbability !== undefined ||
-        noulThreshold !== undefined
-      ) {
-        triage = {
-          ...(enabled !== undefined ? { enabled } : {}),
-          ...(api !== undefined ? { api } : {}),
-          ...(model !== undefined ? { model } : {}),
-          ...(url !== undefined ? { url } : {}),
-          ...(token !== undefined ? { token } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-          ...(minConfidence !== undefined ? { minConfidence } : {}),
-          ...(minProbability !== undefined ? { minProbability } : {}),
-          ...(noulThreshold !== undefined ? { noulThreshold } : {}),
-        };
-      }
-    }
-
     if (
       debounceMs !== undefined ||
       inFlightMode !== undefined ||
-      steerRules !== undefined ||
-      triage !== undefined
+      steerRules !== undefined
     ) {
       reply = {
         ...(debounceMs !== undefined ? { debounceMs } : {}),
         ...(inFlightMode !== undefined ? { inFlightMode } : {}),
         ...(steerRules !== undefined ? { steerRules } : {}),
-        ...(triage !== undefined ? { triage } : {}),
       };
     }
   }
@@ -385,6 +388,7 @@ export function parseMagpieYaml(raw: string): MagpieRepoConfig {
     ...(gateway ? { gateway } : {}),
     model: rawModel.trim(),
     ...(allowUsers !== undefined ? { allowUsers } : {}),
+    ...(decision !== undefined ? { decision } : {}),
     ...(reply !== undefined ? { reply } : {}),
     sync,
   };
@@ -410,6 +414,28 @@ export function serializeMagpieYaml(config: MagpieRepoConfig): string {
     doc.allow_users = [...config.allowUsers];
   }
 
+  if (config.decision) {
+    const decObj: Record<string, unknown> = {};
+    if (config.decision.enabled !== undefined) decObj.enabled = config.decision.enabled;
+    if (config.decision.api !== undefined) decObj.api = config.decision.api;
+    if (config.decision.model !== undefined) decObj.model = config.decision.model;
+    if (config.decision.url !== undefined) decObj.url = config.decision.url;
+    if (config.decision.token !== undefined) decObj.token = config.decision.token;
+    if (config.decision.timeoutMs !== undefined) decObj.timeout_ms = config.decision.timeoutMs;
+    if (config.decision.minConfidence !== undefined) {
+      decObj.min_confidence = config.decision.minConfidence;
+    }
+    if (config.decision.minProbability !== undefined) {
+      decObj.min_probability = config.decision.minProbability;
+    }
+    if (config.decision.noulThreshold !== undefined) {
+      decObj.noul_threshold = config.decision.noulThreshold;
+    }
+    if (Object.keys(decObj).length > 0) {
+      doc.decision = decObj;
+    }
+  }
+
   if (config.reply) {
     const replyObj: Record<string, unknown> = {};
     if (config.reply.debounceMs !== undefined) replyObj.debounce_ms = config.reply.debounceMs;
@@ -427,27 +453,6 @@ export function serializeMagpieYaml(config: MagpieRepoConfig): string {
       }
       if (Object.keys(srObj).length > 0) {
         replyObj.steer_rules = srObj;
-      }
-    }
-    if (config.reply.triage) {
-      const trObj: Record<string, unknown> = {};
-      if (config.reply.triage.enabled !== undefined) trObj.enabled = config.reply.triage.enabled;
-      if (config.reply.triage.api !== undefined) trObj.api = config.reply.triage.api;
-      if (config.reply.triage.model !== undefined) trObj.model = config.reply.triage.model;
-      if (config.reply.triage.url !== undefined) trObj.url = config.reply.triage.url;
-      if (config.reply.triage.token !== undefined) trObj.token = config.reply.triage.token;
-      if (config.reply.triage.timeoutMs !== undefined) trObj.timeout_ms = config.reply.triage.timeoutMs;
-      if (config.reply.triage.minConfidence !== undefined) {
-        trObj.min_confidence = config.reply.triage.minConfidence;
-      }
-      if (config.reply.triage.minProbability !== undefined) {
-        trObj.min_probability = config.reply.triage.minProbability;
-      }
-      if (config.reply.triage.noulThreshold !== undefined) {
-        trObj.noul_threshold = config.reply.triage.noulThreshold;
-      }
-      if (Object.keys(trObj).length > 0) {
-        replyObj.triage = trObj;
       }
     }
     if (Object.keys(replyObj).length > 0) {
@@ -476,8 +481,8 @@ export function inferMagpieApi(modelId: string): MagpieApiKind {
   return "openai-completions";
 }
 
-/** Infer the triage classifier wire protocol from a model identifier. */
-export function inferTriageApi(modelId: string): TriageApiKind {
+/** Infer the decision model wire protocol from a model identifier. */
+export function inferDecisionApi(modelId: string): DecisionApiKind {
   const normalized = modelId.trim().toLowerCase();
   if (
     normalized.startsWith("jev") ||

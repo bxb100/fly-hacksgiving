@@ -4,6 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import type { InFlightMode, MagpieSteerRules } from "../shared/magpie-config.js";
+import type { GitHubPermissionLevel } from "../shared/protocol.js";
 
 export interface RepoSpriteRecord {
   readonly repoFullName: string;
@@ -49,6 +50,7 @@ export type JobPhase =
 
 export interface JobDispatchMeta {
   readonly spriteName: string;
+  readonly defaultBranch?: string;
   readonly allowedPublishBranch: string | null;
   readonly eyesReactionId?: number;
   readonly inFlightMode: InFlightMode;
@@ -57,10 +59,14 @@ export interface JobDispatchMeta {
   readonly debounceMs: number;
   readonly actors: string[];
   readonly steersInjected: number;
+  readonly steeredDeliveryIds?: readonly string[];
   readonly startedAtMs: number;
   readonly isReadOnlyTask?: boolean;
+  readonly grantedPermissions?: Readonly<Record<string, GitHubPermissionLevel>>;
   readonly tokenRefreshCount?: number;
   readonly lastTokenRefreshAtMs?: number;
+  readonly permissionRequestCount?: number;
+  readonly lastPermissionRequestAtMs?: number;
 }
 
 export interface MentionJobPayload {
@@ -861,6 +867,24 @@ export class ControlDb {
     const rows = this.db
       .prepare(`${baseSql} ORDER BY id ASC`)
       .all(repoFullName, issueNumber) as Array<Parameters<ControlDb["mapThreadMessageRow"]>[0]>;
+    return rows.map((r) => this.mapThreadMessageRow(r));
+  }
+
+  listThreadMessagesByDeliveryIds(deliveryIds: readonly string[]): ThreadMessageRecord[] {
+    if (deliveryIds.length === 0) return [];
+    const placeholders = deliveryIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT id, delivery_id, repo_full_name, issue_number, installation_id, owner, repo,
+                is_pull_request, title, issue_body, actor, actor_id, user_prompt, raw_body,
+                level, via_trigger, trigger_item_type, trigger_comment_id, eyes_reaction_id,
+                review_comment_path, review_comment_line, review_comment_diff_hunk,
+                status, job_id, created_at, updated_at
+         FROM thread_messages
+         WHERE delivery_id IN (${placeholders})
+         ORDER BY id ASC`,
+      )
+      .all(...deliveryIds) as Array<Parameters<ControlDb["mapThreadMessageRow"]>[0]>;
     return rows.map((r) => this.mapThreadMessageRow(r));
   }
 

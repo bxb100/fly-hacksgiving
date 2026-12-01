@@ -1,11 +1,11 @@
 import path from "node:path";
 
 import {
+  DEFAULT_DECISION_TIMEOUT_MS,
   DEFAULT_DEBOUNCE_MS,
   DEFAULT_MAGPIE_GATEWAY_URL,
-  DEFAULT_TRIAGE_TIMEOUT_MS,
+  type DecisionApiKind,
   type InFlightMode,
-  type TriageApiKind,
 } from "../shared/magpie-config.js";
 import type { AutoPublishMode } from "../shared/protocol.js";
 import { DEFAULT_ASSOCIATIONS } from "../shared/triggers.js";
@@ -34,10 +34,10 @@ export interface BotEnv {
   readonly botAllowedUsers: readonly string[];
   readonly debounceMs: number;
   readonly inFlightMode: InFlightMode;
-  readonly triageEnabled: boolean;
-  readonly triageModel: string | undefined;
-  readonly triageApi: TriageApiKind | undefined;
-  readonly triageTimeoutMs: number;
+  readonly decisionEnabled: boolean;
+  readonly decisionModel: string | undefined;
+  readonly decisionApi: DecisionApiKind | undefined;
+  readonly decisionTimeoutMs: number;
   readonly taskTimeoutSeconds: number;
   readonly idleTimeoutSeconds: number;
   readonly maxRuntimeSeconds: number;
@@ -112,7 +112,7 @@ function parseInFlightMode(raw: string | undefined): InFlightMode {
   return v === "steer" ? "steer" : "rerun";
 }
 
-function parseTriageApi(raw: string | undefined): TriageApiKind | undefined {
+function parseDecisionApi(raw: string | undefined): DecisionApiKind | undefined {
   const v = raw?.trim().toLowerCase();
   if (v === "system-one" || v === "openai-completions" || v === "openai-responses") {
     return v;
@@ -204,10 +204,10 @@ export function loadBotEnv(
     botAllowedUsers: parseCsvList(env.BOT_ALLOWED_USERS),
     debounceMs: parseNonNegativeInt(env.PI_BOT_DEBOUNCE_MS, DEFAULT_DEBOUNCE_MS),
     inFlightMode: parseInFlightMode(env.PI_BOT_IN_FLIGHT_MODE),
-    triageEnabled: parseBool(env.PI_BOT_TRIAGE_ENABLED, true),
-    triageModel: env.PI_BOT_TRIAGE_MODEL?.trim() || undefined,
-    triageApi: parseTriageApi(env.PI_BOT_TRIAGE_API),
-    triageTimeoutMs: parsePositiveInt(env.PI_BOT_TRIAGE_TIMEOUT_MS, DEFAULT_TRIAGE_TIMEOUT_MS),
+    decisionEnabled: parseBool(env.PI_BOT_DECISION_ENABLED, true),
+    decisionModel: env.PI_BOT_DECISION_MODEL?.trim() || undefined,
+    decisionApi: parseDecisionApi(env.PI_BOT_DECISION_API),
+    decisionTimeoutMs: parsePositiveInt(env.PI_BOT_DECISION_TIMEOUT_MS, DEFAULT_DECISION_TIMEOUT_MS),
     taskTimeoutSeconds: idleTimeoutSeconds,
     idleTimeoutSeconds,
     maxRuntimeSeconds,

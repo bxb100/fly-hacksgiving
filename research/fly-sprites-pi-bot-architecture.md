@@ -76,18 +76,22 @@ Fly Sprites run as Firecracker microVMs without requiring a Docker daemon:
     - Repository instruction files (`AGENTS*.md`, `CLAUDE.md`) are loaded strictly from the trusted default-branch snapshot before syncing target PR/branch files, and all GitHub/repo inputs are wrapped in `<untrusted_content>` delimiters.
     - Materialization and incremental sync inspect tarball listings and check parent directories via `lstat` (`O_NOFOLLOW` semantics) to block symlink traversal out of `/workspace/repo`.
 
-## 6. Message Routing, System One vs OpenAI Triage, Debounce & In-Flight Steering
+## 6. Message Routing, Decision Model (`decision`), Debounce & In-Flight Steering
 
 1. **Sequential Programmatic Policy**:
-    - Webhook messages are checked in strict order: `deliveryId` deduplication -> authorization (`repo.owner`, `.github/magpie.yaml` `allow_users` by login or numeric user ID, `BOT_ALLOWED_USERS`, `BOT_ALLOWED_ASSOCIATIONS`, bot gate) -> `/pi` trigger fast path (`explicit_request`) -> prior `/pi`-handled thread check (`threads` / `jobs` / `thread_messages`).
-    - Non-trigger messages on untriggered threads or when triage is unconfigured/disabled default to `ignore`.
-2. **Protocol-Separated Slow-Path Triage (`src/server/triage.ts`)**:
-    - **TypeSafe System One (`api: system-one`, `POST /v1/systemone`)**: Sends `{ model, state, questions }` using the Companion Noul + Choice pattern (`is_bot_relevant` Noul + `message_level` Choice) and reads `{ model, answers, usage }`. Routing gates on calibrated probabilities (`noul_threshold`, `min_confidence`, `min_probability`).
-    - **OpenAI-Compatible (`api: openai-completions` -> `POST /v1/chat/completions`, `api: openai-responses` -> `POST /v1/responses`)**: Sends conversational prompt text with strict `json_schema` structured outputs (with `json_object` fallback on Chat Completions HTTP 400), returning `{ level, reason }`.
-    - `candidate` classifications are persisted silently in `thread_messages` (`status='buffered'`) without reactions and merged into the next `explicit_request` prompt; failures fail closed to `ignore`.
+    - Webhook messages are checked in strict order: `deliveryId` deduplication -> authorization (`repo.owner`, `.github/magpie.yaml` `allow_users` by login or numeric user ID, `BOT_ALLOWED_USERS`, `BOT_ALLOWED_ASSOCIATIONS`, bot gate) -> `/pi` trigger fast path (`explicit_request`) -> prior `/pi`-handled thread check (`threads` / `jobs` / `thread_messages`) -> explicit permission approval fast path (`agree to appeal` / `授权`).
+    - Non-trigger messages on untriggered threads or when `decision` is unconfigured/disabled default to `ignore`.
+2. **Protocol-Separated Decision Engine (`src/server/decision.ts`)**:
+    - **TypeSafe System One (`api: system-one`, `POST /v1/systemone`)**: Sends `{ model, state, questions }` using the Companion Noul + Choice pattern (`is_bot_relevant` + `message_level` for thread triage; `has_clear_user_authorization` + `permission_decision` for token escalation) and reads `{ model, answers, usage }`. Routing gates on calibrated probabilities (`noul_threshold`, `min_confidence`, `min_probability`).
+    - **OpenAI-Compatible (`api: openai-completions` -> `POST /v1/chat/completions`, `api: openai-responses` -> `POST /v1/responses`)**: Sends conversational prompt text with strict `json_schema` structured outputs (with `json_object` fallback on Chat Completions HTTP 400), returning `{ level, reason }` or `{ decision, reason }`.
+    - `candidate` classifications are persisted silently in `thread_messages` (`status='buffered'`) without reactions and merged into the next `explicit_request` prompt; failures fail closed to `ignore` (or `deny` for permission escalation).
 3. **2.5s Wake Debounce & In-Flight Rerun / Steering**:
     - `jobs.run_after` persists the debounce window (`reply.debounce_ms`, default `2500` ms) in SQLite, merging rapid `explicit_request` messages into a single turn (`Requests (Merged Turn)`).
     - Messages arriving during an active `running` turn either accumulate into a follow-up debounced rerun (`in_flight_mode: rerun`) or are written to `/var/lib/pi-bot/steer/*.json` (`in_flight_mode: steer`, subject to `steer_rules`). Inside the Sprite, `runner.mjs` submits them via `pi-durable` with `whenBusy: "steer", whenIdle: "reject"`; any rejected or capped messages fall back automatically to a follow-up rerun.
+4. **Task-Scoped GitHub Token Permission Escalation (`github_request_token_permissions` / `POST /internal/request-github-token-permissions`)**:
+    - Tasks start with least-privilege scoped tokens (`issues: read`). When the agent needs elevated permissions (such as `issues: write`), it invokes `github_request_token_permissions` with the minimal scopes and reason.
+    - The control plane checks current-turn authorized user messages first with programmatic matching (`agree to appeal` / `授权`, ignoring negated forms, code blocks, and blockquotes), and falls back to `evaluatePermissionDecision` using the repository's default-branch `.github/magpie.yaml` `decision` configuration (fail-closed to `deny`).
+    - Approved scopes are merged for the current task only, preserved across `POST /internal/refresh-github-token` calls during the same task, applied immediately in the runner's `GithubTokenManager` without exposing the token string in LLM tool output, and revoked when the task finishes.
 
 ## 7. Asynchronous Sprite Dispatch & Callback Wakeup
 
@@ -97,7 +101,7 @@ To allow `pi-bot` to scale to zero freely during long-running agent turns withou
 
 1. **Detachable Sprite Sessions (`src/server/sprites.ts`)**:
     - When `PI_BOT_EXEC_MODE=async` (default whenever `PI_BOT_CALLBACK_URL` or Fly's `FLY_APP_NAME` is present), `JobOrchestrator` dispatches `runner.mjs run-task` via `@fly/sprites`'s `sprite.createSession(..., { detachable: true, tty: true, maxRunAfterDisconnect })` (`BOT_SPRITE_MAX_RUN_AFTER_DISCONNECT`: `BOT_MAX_RUNTIME_SECONDS + 120s` when a max runtime is set, otherwise `24h`), captures the `sessionId`, and calls `cmd.close()` (never `cmd.kill()`) to detach cleanly.
-    - Active detachable sessions keep the Sprite VM awake until `runner.mjs` exits or `max_run_after_disconnect` expires.
+    - Detached sessions do **not** keep the Sprite VM awake by themselves. Fly Sprites pause to `warm` after roughly 30 seconds without a Tasks API hold; open TCP connections drop and the VM freezes, so a long model call or silent tool step can stall mid-run. `max_run_after_disconnect` only controls how long the detached command may continue after the client disconnects; it does not prevent the Sprite from pausing. `src/runner/sprite-task.ts` holds the Sprite with `PUT /v1/tasks` (5-minute expiry, refreshed every 60 seconds, `DELETE` on exit) over `/.sprite/api.sock` for every callback-enabled runner task; otherwise jobs freeze whenever `pi-bot` auto-stops and its reconcile loop stops touching the Sprite.
 2. **Per-Attempt Authenticated Callback Wakeup (`POST /internal/task-complete`)**:
     - Each dispatch generates a random 32-byte token whose SHA-256 digest is stored in `jobs.callback_token_hash`, passing the raw token transiently as `PI_BOT_CALLBACK_TOKEN` to the Sprite session (deleted immediately from `process.env` in `runTaskCommand` and stripped in `buildSanitizedShellEnv`).
     - When `executeAgentTask` finishes, `runner.mjs` atomically writes `/var/lib/pi-bot/output.json` tagged with `{ jobId, attempt, deliveryId }`, best-effort revokes its scoped `GITHUB_TOKEN` (`DELETE /installation/token`), and POSTs `POST <callbackBaseUrl>/internal/task-complete` with exponential-backoff retries (covering Fly Machine cold boots).

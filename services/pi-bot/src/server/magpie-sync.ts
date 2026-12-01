@@ -520,6 +520,7 @@ export class MagpieSyncManager {
       ...(currentConfig.gateway ? { gateway: currentConfig.gateway } : {}),
       model: currentConfig.model,
       ...(currentConfig.allowUsers ? { allowUsers: currentConfig.allowUsers } : {}),
+      ...(currentConfig.decision ? { decision: currentConfig.decision } : {}),
       ...(currentConfig.reply ? { reply: currentConfig.reply } : {}),
       sync: {
         intervalMinutes: currentConfig.sync.intervalMinutes,

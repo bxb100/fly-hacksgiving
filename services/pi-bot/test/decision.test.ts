@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { classifyMessageSlowPath } from "../src/server/triage.js";
+import {
+  classifyMessageSlowPath,
+  evaluatePermissionDecision,
+  findProgrammaticPermissionApproval,
+} from "../src/server/decision.js";
 
 describe("classifyMessageSlowPath", () => {
   const baseInput = {
@@ -118,7 +122,7 @@ describe("classifyMessageSlowPath", () => {
     });
     expect(resNoul.level).toBe("ignore");
     expect(resNoul.noulProbability).toBe(0.12);
-    expect(resNoul.reason).toContain("triage_noul_below_threshold");
+    expect(resNoul.reason).toContain("decision_noul_below_threshold");
 
     const lowConfFetch: typeof fetch = async () =>
       new Response(
@@ -147,7 +151,7 @@ describe("classifyMessageSlowPath", () => {
     });
     expect(resConf.level).toBe("ignore");
     expect(resConf.rawChoice).toBe("explicit_request");
-    expect(resConf.reason).toContain("triage_low_confidence");
+    expect(resConf.reason).toContain("decision_low_confidence");
 
     const lowProbFetch: typeof fetch = async () =>
       new Response(
@@ -176,7 +180,7 @@ describe("classifyMessageSlowPath", () => {
     });
     expect(resProb.level).toBe("ignore");
     expect(resProb.rawChoice).toBe("explicit_request");
-    expect(resProb.reason).toContain("triage_low_probability");
+    expect(resProb.reason).toContain("decision_low_probability");
   });
 
   it("calls OpenAI Chat Completions /v1/chat/completions with json_schema and falls back to json_object on 400", async () => {
@@ -305,5 +309,216 @@ describe("classifyMessageSlowPath", () => {
     });
     expect(resThrow.level).toBe("ignore");
     expect(resThrow.reason).not.toContain("sk-magpie-key-secret");
+  });
+});
+
+describe("findProgrammaticPermissionApproval", () => {
+  it("matches explicit English and Chinese approval phrases case-insensitively", () => {
+    expect(
+      findProgrammaticPermissionApproval([{ actor: "alice", body: "Agree to Appeal" }]),
+    ).toEqual({
+      approved: true,
+      matchedActor: "alice",
+      matchedPhrase: "Agree to Appeal",
+    });
+
+    const doubleG = "agg" + "ree to appeal";
+    expect(
+      findProgrammaticPermissionApproval([{ actor: "alice", body: `${doubleG}, please edit the issue` }]),
+    ).toEqual({
+      approved: true,
+      matchedActor: "alice",
+      matchedPhrase: doubleG,
+    });
+
+    expect(
+      findProgrammaticPermissionApproval([{ actor: "bob", body: "/pi 授权关闭这个 issue" }]),
+    ).toEqual({
+      approved: true,
+      matchedActor: "bob",
+      matchedPhrase: "授权",
+    });
+  });
+
+  it("rejects negated forms and ignores fenced code blocks or quoted lines", () => {
+    expect(
+      findProgrammaticPermissionApproval([
+        { actor: "alice", body: "I do not agree to appeal" },
+        { actor: "alice", body: "don't agree to appeal" },
+        { actor: "alice", body: "不要授权，也拒绝授权" },
+        { actor: "alice", body: "不授权" },
+        { actor: "alice", body: "> agree to appeal\n> 授权\nJust quoting the docs." },
+        { actor: "alice", body: "```txt\nagree to appeal\n授权\n```\nPlease inspect only." },
+      ]),
+    ).toEqual({ approved: false });
+  });
+});
+
+describe("evaluatePermissionDecision", () => {
+  const basePermInput = {
+    repoFullName: "acme/app",
+    issueNumber: 42,
+    isPullRequest: false,
+    isForkPr: false,
+    title: "Triage issue labels",
+    issueBody: "Old description",
+    actor: "alice",
+    currentPermissions: {
+      contents: "write" as const,
+      pull_requests: "write" as const,
+      issues: "read" as const,
+      metadata: "read" as const,
+    },
+    requestedPermissions: {
+      issues: "write" as const,
+    },
+    reason: "User asked pi-bot to add the bug label to issue #42.",
+    turnMessages: [
+      {
+        actor: "alice",
+        body: "Please add the bug label to this issue now.",
+        createdAt: "2026-12-01T10:00:00Z",
+      },
+    ],
+  };
+
+  it("evaluates System One noul + choice and gates thresholds fail-closed to deny", async () => {
+    const allowFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          model: "jev/system-one",
+          answers: {
+            has_clear_user_authorization: { type: "noul", noul: 0.93 },
+            permission_decision: {
+              type: "choice",
+              choice: "allow",
+              probabilities: { allow: 0.91, deny: 0.09 },
+              confidence: 0.89,
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    const allowed = await evaluatePermissionDecision(basePermInput, {
+      api: "system-one",
+      gatewayUrl: "http://magpie-gateway.flycast",
+      token: "sk-magpie-key-test",
+      model: "jev/system-one",
+      noulThreshold: 0.5,
+      minConfidence: 0.6,
+      minProbability: 0.7,
+      fetchImpl: allowFetch,
+    });
+    expect(allowed).toEqual({
+      decision: "allow",
+      rawChoice: "allow",
+      confidence: 0.89,
+      probability: 0.91,
+      noulProbability: 0.93,
+      api: "system-one",
+      model: "jev/system-one",
+    });
+
+    const lowConfFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          model: "jev/system-one",
+          answers: {
+            has_clear_user_authorization: { type: "noul", noul: 0.9 },
+            permission_decision: {
+              type: "choice",
+              choice: "allow",
+              probabilities: { allow: 0.8, deny: 0.2 },
+              confidence: 0.4,
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    const deniedLowConf = await evaluatePermissionDecision(basePermInput, {
+      api: "system-one",
+      gatewayUrl: "http://magpie-gateway.flycast",
+      token: "sk-magpie-key-test",
+      model: "jev/system-one",
+      minConfidence: 0.6,
+      fetchImpl: lowConfFetch,
+    });
+    expect(deniedLowConf.decision).toBe("deny");
+    expect(deniedLowConf.rawChoice).toBe("allow");
+    expect(deniedLowConf.reason).toContain("decision_low_confidence");
+  });
+
+  it("supports OpenAI completions (with 400 json_object fallback) and responses APIs, failing closed on errors", async () => {
+    let completionsCalls = 0;
+    const completionsFetch: typeof fetch = async () => {
+      completionsCalls += 1;
+      if (completionsCalls === 1) {
+        return new Response("no json_schema", { status: 400 });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: '{"decision":"allow","reason":"User asked to label the issue"}',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const resCompletions = await evaluatePermissionDecision(basePermInput, {
+      api: "openai-completions",
+      gatewayUrl: "http://magpie-gateway.flycast",
+      token: "sk-magpie-key-test",
+      model: "gpt-4o-mini",
+      fetchImpl: completionsFetch,
+    });
+    expect(completionsCalls).toBe(2);
+    expect(resCompletions).toEqual({
+      decision: "allow",
+      reason: "User asked to label the issue",
+      api: "openai-completions",
+      model: "gpt-4o-mini",
+    });
+
+    const responsesFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          output_text: '{"decision":"deny","reason":"No user approval for issues:write"}',
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    const resResponses = await evaluatePermissionDecision(basePermInput, {
+      api: "openai-responses",
+      gatewayUrl: "http://magpie-gateway.flycast",
+      token: "sk-magpie-key-test",
+      model: "gpt-5-mini",
+      fetchImpl: responsesFetch,
+    });
+    expect(resResponses).toEqual({
+      decision: "deny",
+      reason: "No user approval for issues:write",
+      api: "openai-responses",
+      model: "gpt-5-mini",
+    });
+
+    const errFetch: typeof fetch = async () => {
+      throw new Error("Bearer sk-magpie-key-leak timeout");
+    };
+    const resErr = await evaluatePermissionDecision(basePermInput, {
+      api: "openai-responses",
+      gatewayUrl: "http://magpie-gateway.flycast",
+      token: "sk-magpie-key-test",
+      model: "gpt-5-mini",
+      fetchImpl: errFetch,
+    });
+    expect(resErr.decision).toBe("deny");
+    expect(resErr.reason).not.toContain("sk-magpie-key-leak");
   });
 });

@@ -368,10 +368,10 @@ function makeEnv(tmpDir: string, runnerPath: string, pem: string, overrides: Par
     botAllowedUsers: [],
     debounceMs: 0,
     inFlightMode: "rerun",
-    triageEnabled: true,
-    triageModel: undefined,
-    triageApi: undefined,
-    triageTimeoutMs: 15_000,
+    decisionEnabled: true,
+    decisionModel: undefined,
+    decisionApi: undefined,
+    decisionTimeoutMs: 15_000,
     taskTimeoutSeconds: 30,
     idleTimeoutSeconds: 30,
     maxRuntimeSeconds: 0,
@@ -1233,11 +1233,11 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
         "model: claude-sonnet-4-6",
         "allow_users:",
         "  - 55501",
+        "decision:",
+        "  enabled: true",
+        "  model: jev/system-one",
         "reply:",
         "  debounce_ms: 120",
-        "  triage:",
-        "    enabled: true",
-        "    model: jev/system-one",
       ].join("\n"),
     );
 
@@ -1797,6 +1797,8 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     expect(start1.task.callback).toEqual({
       url: "http://127.0.0.1:8080/internal/task-complete",
       tokenRefreshUrl: "http://127.0.0.1:8080/internal/refresh-github-token",
+      tokenPermissionRequestUrl:
+        "http://127.0.0.1:8080/internal/request-github-token-permissions",
       jobId: req1.jobId,
       attempt: 1,
     });
@@ -2400,6 +2402,429 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     expect(github.mintedScopedTokens.at(-1)?.options.permissions.pull_requests).toBe("read");
 
     await orchestrator.stop();
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("handles GitHub token permission escalation via programmatic approval, decision model fallback, refresh preservation, and task-scoped revocation", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-perm-esc-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+
+    class AsyncPermSprite extends FakeSprite {
+      private sessionSeq = 0;
+      readonly detachedStarts: Array<{
+        sessionId: string;
+        task: RunnerTaskPayload;
+        callbackToken: string;
+        githubToken: string;
+        maxRunAfterDisconnect?: string;
+      }> = [];
+
+      async exec(command: string, options?: SpriteExecOptions): Promise<SpriteExecOutput> {
+        if (/^kill\s+-0\s+\d+$/.test(command)) {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return await super.exec(command, options);
+      }
+
+      async startDetachedSession(
+        _command: string,
+        _args: readonly string[],
+        options?: SpriteStartDetachedOptions,
+      ): Promise<{ readonly sessionId: string }> {
+        this.sessionSeq += 1;
+        const sessionId = String(this.sessionSeq);
+        const taskRaw = this.files.get("/var/lib/pi-bot/task.json")?.toString("utf8");
+        const task = JSON.parse(taskRaw ?? "{}") as RunnerTaskPayload;
+        this.seenPayloads.push(task);
+        this.detachedStarts.push({
+          sessionId,
+          task,
+          callbackToken: options?.env?.PI_BOT_CALLBACK_TOKEN ?? "",
+          githubToken: options?.env?.GITHUB_TOKEN ?? "",
+          maxRunAfterDisconnect: options?.maxRunAfterDisconnect,
+        });
+        if (task.callback && task.runningStatePath) {
+          this.files.set(
+            task.runningStatePath,
+            Buffer.from(
+              JSON.stringify({
+                jobId: task.callback.jobId,
+                attempt: task.callback.attempt,
+                deliveryId: task.deliveryId,
+                pid: 30_000 + this.sessionSeq,
+                startedAt: new Date().toISOString(),
+              }),
+              "utf8",
+            ),
+          );
+        }
+        return { sessionId };
+      }
+
+      async listSessions(): Promise<readonly SpriteSessionInfo[]> {
+        return this.detachedStarts.map((s) => ({
+          id: s.sessionId,
+          command: "node /opt/pi-bot/runner.mjs",
+          isActive: true,
+        }));
+      }
+    }
+
+    const sprite = new AsyncPermSprite("pi-acme-app-perm");
+    const sprites: SpriteBackend = {
+      async ensureSprite() {
+        return { sprite, created: false };
+      },
+    };
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    github.fileContents.set(
+      `main:${MAGPIE_CONFIG_PATH}`,
+      [
+        "model: claude-sonnet-4-6",
+        "decision:",
+        "  enabled: true",
+        "  api: system-one",
+        "  model: jev/system-one",
+        "reply:",
+        "  debounce_ms: 0",
+        "  in_flight_mode: steer",
+      ].join("\n"),
+    );
+
+    const decisionCalls: Array<Record<string, unknown>> = [];
+    let nextDecisionChoice: "allow" | "deny" = "deny";
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/v1/systemone")) {
+        const body = JSON.parse(String(init?.body)) as {
+          state: Record<string, unknown>;
+          questions: Record<string, unknown>;
+        };
+        decisionCalls.push(body);
+        if ("has_clear_user_authorization" in body.questions) {
+          return new Response(
+            JSON.stringify({
+              model: "jev/system-one",
+              answers: {
+                has_clear_user_authorization: {
+                  type: "noul",
+                  noul: nextDecisionChoice === "allow" ? 0.94 : 0.2,
+                },
+                permission_decision: {
+                  type: "choice",
+                  choice: nextDecisionChoice,
+                  probabilities: {
+                    allow: nextDecisionChoice === "allow" ? 0.92 : 0.1,
+                    deny: nextDecisionChoice === "allow" ? 0.08 : 0.9,
+                  },
+                  confidence: 0.9,
+                },
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const env = makeEnv(tmpDir, runnerPath, pem, {
+      execMode: "async",
+      callbackBaseUrl: "http://127.0.0.1:8080",
+      inFlightMode: "steer",
+    });
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites,
+      fetchImpl: mockFetch,
+      toolkitInstaller: async () => {},
+      tokenRefreshMinIntervalMs: 0,
+      permissionRequestMinIntervalMs: 0,
+      log: () => {},
+    });
+    const server = createWebhookServer({
+      env,
+      db,
+      github,
+      orchestrator,
+      fetchImpl: mockFetch,
+      log: () => {},
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const postWebhook = async (deliveryId: string, bodyObj: unknown) => {
+      const bodyStr = JSON.stringify(bodyObj);
+      const sig = `sha256=${createHmac("sha256", env.githubWebhookSecret).update(bodyStr).digest("hex")}`;
+      return await fetch(`${baseUrl}/webhook`, {
+        method: "POST",
+        headers: {
+          "X-GitHub-Event": "issue_comment",
+          "X-GitHub-Delivery": deliveryId,
+          "X-Hub-Signature-256": sig,
+        },
+        body: bodyStr,
+      });
+    };
+
+    // 1. Start job #1 without explicit authorization -> baseline permissions have issues: read
+    const rStart = await postWebhook("perm-del-1", {
+      action: "created",
+      installation: { id: 1 },
+      repository: {
+        name: "app",
+        full_name: "acme/app",
+        default_branch: "main",
+        owner: { login: "acme" },
+      },
+      issue: { number: 88, title: "Issue #88", body: "Need triage", user: { login: "alice" } },
+      comment: {
+        id: 8801,
+        body: "/pi check this issue",
+        user: { login: "alice", type: "User" },
+        author_association: "OWNER",
+      },
+    });
+    expect(rStart.status).toBe(202);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(sprite.detachedStarts).toHaveLength(1);
+    const start1 = sprite.detachedStarts[0]!;
+    expect(start1.task.githubTokenPermissions).toEqual({
+      contents: "write",
+      pull_requests: "write",
+      issues: "read",
+      metadata: "read",
+    });
+
+    const permUrl = `${baseUrl}/internal/request-github-token-permissions`;
+    // Unauthorized bearer token -> 401
+    const unauthResp = await fetch(permUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer wrong-token",
+      },
+      body: JSON.stringify({
+        jobId: start1.task.callback!.jobId,
+        attempt: 1,
+        deliveryId: "perm-del-1",
+        permissions: { issues: "write" },
+        reason: "Add bug label",
+      }),
+    });
+    expect(unauthResp.status).toBe(401);
+
+    // 2. No programmatic approval + decision model says deny -> denied fail-closed
+    nextDecisionChoice = "deny";
+    const denyResp = await fetch(permUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${start1.callbackToken}`,
+      },
+      body: JSON.stringify({
+        jobId: start1.task.callback!.jobId,
+        attempt: 1,
+        deliveryId: "perm-del-1",
+        permissions: { issues: "write" },
+        reason: "Add bug label",
+      }),
+    });
+    expect(denyResp.status).toBe(200);
+    const denyJson = (await denyResp.json()) as { approved: boolean; hint?: string };
+    expect(denyJson.approved).toBe(false);
+    expect(denyJson.hint).toContain("agree to appeal");
+    expect(decisionCalls).toHaveLength(1);
+
+    // 3. Decision model says allow -> approved via decision_model
+    nextDecisionChoice = "allow";
+    const allowModelResp = await fetch(permUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${start1.callbackToken}`,
+      },
+      body: JSON.stringify({
+        jobId: start1.task.callback!.jobId,
+        attempt: 1,
+        deliveryId: "perm-del-1",
+        permissions: { issues: "write" },
+        reason: "Add bug label requested by user",
+      }),
+    });
+    expect(allowModelResp.status).toBe(200);
+    const allowModelJson = (await allowModelResp.json()) as {
+      approved: boolean;
+      via?: string;
+      token?: string;
+      permissions?: Record<string, string>;
+    };
+    expect(allowModelJson.approved).toBe(true);
+    expect(allowModelJson.via).toBe("decision_model");
+    expect(allowModelJson.token).toMatch(/^ghs_scoped_/);
+    expect(allowModelJson.permissions).toEqual({
+      contents: "write",
+      pull_requests: "write",
+      issues: "write",
+      metadata: "read",
+    });
+    expect(decisionCalls).toHaveLength(2);
+
+    // 4. Subsequent request for already-granted issues: write returns already_granted without calling decision model
+    const alreadyResp = await fetch(permUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${start1.callbackToken}`,
+      },
+      body: JSON.stringify({
+        jobId: start1.task.callback!.jobId,
+        attempt: 1,
+        deliveryId: "perm-del-1",
+        permissions: { issues: "write" },
+        reason: "Add another label",
+      }),
+    });
+    const alreadyJson = (await alreadyResp.json()) as { approved: boolean; via?: string };
+    expect(alreadyJson.approved).toBe(true);
+    expect(alreadyJson.via).toBe("already_granted");
+    expect(decisionCalls).toHaveLength(2);
+
+    // 5. Mid-task refresh preserves elevated issues: write
+    const refreshResp = await fetch(`${baseUrl}/internal/refresh-github-token`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${start1.callbackToken}`,
+      },
+      body: JSON.stringify({
+        jobId: start1.task.callback!.jobId,
+        attempt: 1,
+        deliveryId: "perm-del-1",
+      }),
+    });
+    expect(refreshResp.status).toBe(200);
+    expect(github.mintedScopedTokens.at(-1)?.options.permissions.issues).toBe("write");
+
+    // 6. User posts "授权" (without /pi) on this handled thread -> fast-path steers in-flight and programmatic approval skips decision model
+    const rChineseApproval = await postWebhook("perm-del-2", {
+      action: "created",
+      installation: { id: 1 },
+      repository: {
+        name: "app",
+        full_name: "acme/app",
+        default_branch: "main",
+        owner: { login: "acme" },
+      },
+      issue: { number: 88, title: "Issue #88", body: "Need triage", user: { login: "alice" } },
+      comment: {
+        id: 8802,
+        body: "授权：允许更新 actions 和 issues",
+        user: { login: "alice", type: "User" },
+        author_association: "OWNER",
+      },
+    });
+    expect(rChineseApproval.status).toBe(202);
+    const chineseJson = (await rChineseApproval.json()) as {
+      steered?: boolean;
+      permissionApprovalFastPath?: boolean;
+    };
+    expect(chineseJson.permissionApprovalFastPath).toBe(true);
+    expect(chineseJson.steered).toBe(true);
+
+    const progResp = await fetch(permUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${start1.callbackToken}`,
+      },
+      body: JSON.stringify({
+        jobId: start1.task.callback!.jobId,
+        attempt: 1,
+        deliveryId: "perm-del-1",
+        permissions: { actions: "write" },
+        reason: "Rerun workflow",
+      }),
+    });
+    const progJson = (await progResp.json()) as {
+      approved: boolean;
+      via?: string;
+      permissions?: Record<string, string>;
+    };
+    expect(progJson.approved).toBe(true);
+    expect(progJson.via).toBe("programmatic");
+    expect(progJson.permissions?.actions).toBe("write");
+    expect(progJson.permissions?.issues).toBe("write");
+    // Decision model was NOT called for programmatic approval
+    expect(decisionCalls).toHaveLength(2);
+
+    // 7. Complete job #1 -> all minted tokens revoked; next job starts back at baseline issues: read
+    await sprite.writeFile(
+      "/var/lib/pi-bot/output.json",
+      JSON.stringify({
+        success: true,
+        response: "Done with job 1",
+        jobId: start1.task.callback!.jobId,
+        attempt: 1,
+        deliveryId: "perm-del-1",
+      }),
+    );
+    const completeResp = await fetch(`${baseUrl}/internal/task-complete`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${start1.callbackToken}`,
+      },
+      body: JSON.stringify({
+        jobId: start1.task.callback!.jobId,
+        attempt: 1,
+        deliveryId: "perm-del-1",
+        exitCode: 0,
+      }),
+    });
+    expect(completeResp.status).toBe(200);
+    expect(github.revokedTokens.length).toBeGreaterThanOrEqual(4);
+
+    // Start job #2 with programmatic `agree to appeal` in initial prompt -> starts at baseline until requested, then programmatic approves
+    const rJob2 = await postWebhook("perm-del-3", {
+      action: "created",
+      installation: { id: 1 },
+      repository: {
+        name: "app",
+        full_name: "acme/app",
+        default_branch: "main",
+        owner: { login: "acme" },
+      },
+      issue: { number: 88, title: "Issue #88", body: "Need triage", user: { login: "alice" } },
+      comment: {
+        id: 8803,
+        body: "/pi please close issue, agree to appeal",
+        user: { login: "alice", type: "User" },
+        author_association: "OWNER",
+      },
+    });
+    expect(rJob2.status).toBe(202);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(sprite.detachedStarts).toHaveLength(2);
+    const start2 = sprite.detachedStarts[1]!;
+    expect(start2.task.githubTokenPermissions).toEqual({
+      contents: "write",
+      pull_requests: "write",
+      issues: "read",
+      metadata: "read",
+    });
+
+    await orchestrator.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
   });

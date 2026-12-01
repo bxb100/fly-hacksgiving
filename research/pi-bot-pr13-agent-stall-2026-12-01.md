@@ -183,3 +183,24 @@ Job 42 (`fbeb9264`, PR #15 continuation) finished `done` after 2,062,401 ms (34.
 - Base: `pi-bot/issue-12-policy` (PR #15), head: `pi-bot/issue-12-policy-bundle`
 - Commit: `b5e7e8dcd2d679b4e27f29e5c133987d899a3b4c`
 - CI: `pi-bot`, `ingress-guard`, and `infra` all pass; merge state `CLEAN` / `MERGEABLE`
+
+## Job 43 Sprite Auto-Pause During PR #15 Conflict Resolution (2026-12-01)
+
+After the owner comment `solve this conflict` at 11:00:03Z, job 43 was dispatched at 11:01:40Z to Sprite `pi-bxb100-fly-hacksgiving-16b125a6`, session 66. The control-plane Machine auto-stopped at 11:04:59Z because Fly auto-stop only tracks inbound HTTP traffic.
+
+The runner process did not die. `/var/lib/pi-bot/running.json` recorded `startedAt=11:01:42Z` and `lastProgressAt=11:04:05Z`, then stopped changing while the Sprite was idle. `getSprite` reported `cold`; `listSessions` reported session 66 `isActive=false`; `/proc/66` still existed with 128 MB RSS and the process command was `runner.mjs run-task`. An API read woke the Sprite at 11:21:20Z; `lastProgressAt` resumed at 11:24:08Z and 11:26:13Z. After roughly three more minutes without external activity, the Sprite returned to `cold` and `lastProgressAt` froze again at 11:26:13Z.
+
+Root cause: Fly Sprites pauses to `warm` roughly 30 seconds after its last activity; open TCP connections drop and the VM freezes. Detached sessions, background processes, and outbound model connections do not count as activity. `BOT_SPRITE_MAX_RUN_AFTER_DISCONNECT=24h` only controls how long a detached command may survive a client disconnect; it does not hold the Sprite awake. The runner never registered a Tasks API hold, and `GET /v1/tasks` on `/.sprite/api.sock` returned `{"tasks":[]}`.
+
+The fix is the official Sprites Tasks API (`POST/PUT/DELETE /v1/tasks` over `/.sprite/api.sock`): create a task with a 5-minute expiry at runner start, refresh every 60 seconds, and delete it on exit. `pi-sprite-keepalive` uses the same pattern. A manual `pi-bot-job-43-manual` task with `expire: 10m` was added at 11:32:40Z and extended to `1h` at 11:36:09Z; `lastProgressAt` resumed immediately (11:34:28Z, 11:35:02Z) and continued without external access (11:39:33Z, 11:40:03Z).
+
+Risk: while paused, the control plane's lease (`max(900s, 1200s + 180s)`, 23 minutes) can expire. `isDispatchedJobAliveOnSprite()` falls back to `running.json` plus `kill -0 <pid>` when `listSessions()` reports the detached session inactive, so fresh progress protects the attempt. If progress is older than the lease grace window, reconciliation kills the session and requeues the job; the next attempt restores the base checkpoint and loses uncommitted worktree changes, reproducing the job 41 rollback.
+
+### Implementation (working tree, 2026-12-01)
+
+- `services/pi-bot/src/runner/sprite-task.ts`: Tasks API client over `/.sprite/api.sock`; unique task name `pi-bot-job-<jobId>-<attempt>`, `5m` expiry, 60-second heartbeat, DELETE on exit, best-effort logging, and no-op outside a Sprite.
+- `services/pi-bot/src/runner/cli.ts`: starts the hold after `running.json` is written, keeps it alive through `executeAgentTask`, and releases it after the completion callback in the `finally` path.
+- `services/pi-bot/test/sprite-task.test.ts`: covers register/refresh/delete, no-op outside a Sprite, and transient-failure retry. `services/pi-bot/test/agent.test.ts` asserts the runner starts and stops the hold for a callback-enabled task.
+- Validation: `npm run typecheck`, `npm run build`, and full `npx vitest run` (59/59) pass. Production is still running the old runner image until the next `pi-bot` deploy; job 43 is being kept alive by the manual hold described above.
+
+Job 43 completed successfully at 11:47Z and posted both the conflict-resolution summary and the final branch/commit details to PR #15. The manual `pi-bot-job-43-manual` hold was deleted at 12:05Z.
