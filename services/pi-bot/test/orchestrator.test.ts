@@ -167,7 +167,18 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     });
     expect(await dupRes.json()).toMatchObject({ accepted: true, enqueued: false });
 
-    await new Promise((r) => setTimeout(r, 200));
+    // The outcome comment is posted only after bootstrap, run, reaction updates, and token
+    // revocation settle, so polling for it deterministically gates every turn-side effect.
+    await vi.waitFor(
+      () => {
+        expect(github.comments[0]?.body).toContain("Answered turn 1 using claude-sonnet-4-6");
+        expect(github.reactions.map((r) => r.reaction)).toEqual(["eyes", "rocket"]);
+        expect(github.deletedReactions).toEqual([
+          { target: { kind: "issue_comment", commentId: 101 }, reactionId: 1 },
+        ]);
+      },
+      { timeout: 15_000 },
+    );
 
     expect(toolkitInstallCount).toBe(1);
     expect(sprite.checkpoints).toEqual(["v1"]);
@@ -188,11 +199,6 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       repoRev: "base-sha-1",
       magpieLibraryEtag: "\"lib-v1\"",
     });
-    expect(github.comments[0]?.body).toContain("Answered turn 1 using claude-sonnet-4-6");
-    expect(github.reactions.map((r) => r.reaction)).toEqual(["eyes", "rocket"]);
-    expect(github.deletedReactions).toEqual([
-      { target: { kind: "issue_comment", commentId: 101 }, reactionId: 1 },
-    ]);
 
     const runTaskCall = sprite.commands.find(
       (c) => c.kind === "execFile" && c.cmd.includes("run-task"),
@@ -257,13 +263,17 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       body: issueComment2,
     });
 
-    await new Promise((r) => setTimeout(r, 150));
+    await vi.waitFor(
+      () => {
+        expect(github.comments[1]?.body).toContain(
+          "Answered turn 2 using claude-sonnet-4-6 (fork=false, targetSha=issue-branch-sha-2)",
+        );
+      },
+      { timeout: 15_000 },
+    );
 
     // Reused base checkpoint v1 since repo_rev didn't change
     expect(toolkitInstallCount).toBe(1);
-    expect(github.comments[1]?.body).toContain(
-      "Answered turn 2 using claude-sonnet-4-6 (fork=false, targetSha=issue-branch-sha-2)",
-    );
     expect(sprite.seenPayloads[1]?.allowedPublishBranch).toBe("pi-bot/issue-5");
 
     // Fork PR mention: must read main:.github/magpie.yaml and disallow publishing
@@ -300,20 +310,23 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       body: forkPrComment,
     });
 
-    await new Promise((r) => setTimeout(r, 150));
-
-    expect(github.comments[2]?.body).toContain(
-      "Answered turn 1 using claude-sonnet-4-6 (fork=true",
+    await vi.waitFor(
+      () => {
+        expect(github.comments[2]?.body).toContain(
+          "Answered turn 1 using claude-sonnet-4-6 (fork=true",
+        );
+        // Fork PR must receive read-only scoped token and revoke it after task
+        expect(github.mintedScopedTokens[3]?.options.permissions).toEqual({
+          contents: "read",
+          pull_requests: "read",
+          issues: "read",
+          metadata: "read",
+        });
+        expect(github.revokedTokens).toContain(github.mintedScopedTokens[3]?.token);
+      },
+      { timeout: 15_000 },
     );
     expect(sprite.seenPayloads[2]?.allowedPublishBranch).toBeNull();
-    // Fork PR must receive read-only scoped token and revoke it after task
-    expect(github.mintedScopedTokens[3]?.options.permissions).toEqual({
-      contents: "read",
-      pull_requests: "read",
-      issues: "read",
-      metadata: "read",
-    });
-    expect(github.revokedTokens).toContain(github.mintedScopedTokens[3]?.token);
 
     // Missing checkpoint triggers automatic re-bootstrap instead of failing
     sprite.checkpoints.length = 0;
@@ -348,9 +361,13 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       },
       body: issueComment4,
     });
-    await new Promise((r) => setTimeout(r, 150));
-    expect(toolkitInstallCount).toBe(2);
-    expect(sprite.checkpoints).toEqual(["v2"]);
+    await vi.waitFor(
+      () => {
+        expect(toolkitInstallCount).toBe(2);
+        expect(sprite.checkpoints).toEqual(["v2"]);
+      },
+      { timeout: 15_000 },
+    );
 
     // Merged PR into default branch enqueues refresh_snapshot and rebuilds base checkpoint + synced Magpie library
     currentEtag = "\"lib-v2\"";
@@ -384,13 +401,17 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       body: mergedPrEvent,
     });
     expect(mergedRes.status).toBe(202);
-    await new Promise((r) => setTimeout(r, 250));
-    expect(sprite.checkpoints).toEqual(["v2", "v3"]);
-    expect(db.getRepoSprite("acme/app")).toMatchObject({
-      baseCheckpointId: "v3",
-      repoRev: "base-sha-1",
-      magpieLibraryEtag: "\"lib-v2\"",
-    });
+    await vi.waitFor(
+      () => {
+        expect(sprite.checkpoints).toEqual(["v2", "v3"]);
+        expect(db.getRepoSprite("acme/app")).toMatchObject({
+          baseCheckpointId: "v3",
+          repoRev: "base-sha-1",
+          magpieLibraryEtag: "\"lib-v2\"",
+        });
+      },
+      { timeout: 15_000 },
+    );
 
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await orchestrator.stop();
@@ -519,10 +540,14 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
     // Force attempt=1 before claim so claim yields attempt=2 (> 1) to trigger salvage before restore
     db3.db.prepare("UPDATE jobs SET attempt = 1 WHERE id = ?").run(q2.id!);
     orchestrator.kick();
-    await new Promise((r) => setTimeout(r, 150));
 
     // Turn count should include old + salvaged + new = 3 turns!
-    expect(github.comments[0]?.body).toContain("Answered turn 3");
+    await vi.waitFor(
+      () => {
+        expect(github.comments[0]?.body).toContain("Answered turn 3");
+      },
+      { timeout: 15_000 },
+    );
 
     // Ensure non-404 sprite error is surfaced & redacted
     db3.enqueueJob({
@@ -555,10 +580,13 @@ describe("Webhook + ControlDb + JobOrchestrator", () => {
       log: () => {},
     });
     failingOrch.kick();
-    await new Promise((r) => setTimeout(r, 120));
-
-    expect(failingGithub.comments[0]?.body).toContain("Run ID: `del-err`");
-    expect(failingGithub.comments[0]?.body).not.toContain("sk-magpie-key-secret123");
+    await vi.waitFor(
+      () => {
+        expect(failingGithub.comments[0]?.body).toContain("Run ID: `del-err`");
+        expect(failingGithub.comments[0]?.body).not.toContain("sk-magpie-key-secret123");
+      },
+      { timeout: 15_000 },
+    );
 
     await orchestrator.stop();
     await failingOrch.stop();
