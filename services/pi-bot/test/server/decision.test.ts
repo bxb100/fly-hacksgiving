@@ -4,7 +4,9 @@ import {
   classifyMessageSlowPath,
   evaluatePermissionDecision,
   findProgrammaticPermissionApproval,
-} from "../src/server/decision.js";
+  resolveRepoDecisionConfig,
+} from "../../src/server/decision.js";
+import { parseMagpieYaml } from "../../src/server/magpie-config.js";
 
 describe("classifyMessageSlowPath", () => {
   const baseInput = {
@@ -520,5 +522,57 @@ describe("evaluatePermissionDecision", () => {
     });
     expect(resErr.decision).toBe("deny");
     expect(resErr.reason).not.toContain("sk-magpie-key-leak");
+  });
+});
+
+describe("resolveRepoDecisionConfig", () => {
+  const baseEnv = {
+    decisionEnabled: true,
+    decisionModel: "jev/system-one",
+    decisionApi: undefined,
+    decisionTimeoutMs: 15_000,
+    magpieGatewayUrl: "http://magpie-gateway.flycast",
+    magpieGatewayKey: "sk-magpie-key-env",
+  };
+
+  it("uses env gateway URL and token while ignoring legacy gateway fields in YAML", () => {
+    const repoCfg = parseMagpieYaml(
+      [
+        "gateway:",
+        "  url: http://legacy.invalid:3425",
+        "  token: sk-legacy-token",
+        "model: group/auto",
+        "api: openai-completions",
+      ].join("\n"),
+    );
+
+    const resolved = resolveRepoDecisionConfig(repoCfg, baseEnv);
+    expect(resolved).toMatchObject({
+      api: "system-one",
+      gatewayUrl: "http://magpie-gateway.flycast",
+      token: "sk-magpie-key-env",
+      model: "jev/system-one",
+    });
+  });
+
+  it("still honors explicit decision.url and decision.token overrides", () => {
+    const repoCfg = parseMagpieYaml(
+      [
+        "model: group/auto",
+        "decision:",
+        "  api: openai-responses",
+        "  model: gpt-5-mini",
+        "  url: https://decision.example",
+        "  token: sk-decision-override",
+      ].join("\n"),
+    );
+
+    const resolved = resolveRepoDecisionConfig(repoCfg, baseEnv);
+    expect(resolved).toMatchObject({
+      api: "openai-responses",
+      gatewayUrl: "https://decision.example",
+      token: "sk-decision-override",
+      model: "gpt-5-mini",
+    });
   });
 });

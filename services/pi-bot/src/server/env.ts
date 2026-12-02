@@ -25,7 +25,6 @@ export interface BotEnv {
   readonly magpieGatewayApi: string | undefined;
   readonly magpieDefaultModel: string | undefined;
   readonly magpieAgentId: string;
-  readonly onboardingIncludeToken: boolean;
   readonly syncPollTickSeconds: number;
   readonly botTrigger: string;
   readonly botAutoPublish: AutoPublishMode;
@@ -194,7 +193,6 @@ export function loadBotEnv(
     magpieGatewayApi: env.MAGPIE_GATEWAY_API?.trim() || undefined,
     magpieDefaultModel: env.MAGPIE_DEFAULT_MODEL?.trim() || undefined,
     magpieAgentId: env.MAGPIE_AGENT_ID?.trim() || "pi",
-    onboardingIncludeToken: parseBool(env.BOT_ONBOARDING_INCLUDE_TOKEN, true),
     syncPollTickSeconds: parsePositiveInt(env.PI_BOT_SYNC_TICK_SECONDS, 30),
     botTrigger: env.BOT_TRIGGER?.trim() || "/pi",
     botAutoPublish: parseAutoPublish(env.BOT_AUTO_PUBLISH),

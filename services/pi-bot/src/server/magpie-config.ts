@@ -35,12 +35,6 @@ export interface MagpieReplySection {
   readonly steerRules?: MagpieSteerRules;
 }
 
-export interface MagpieGatewaySection {
-  readonly url?: string;
-  readonly token?: string;
-  readonly api?: MagpieApiKind;
-}
-
 export interface MagpieSyncSection {
   readonly intervalMinutes: number;
   readonly libraryEtag?: string;
@@ -54,8 +48,8 @@ export interface MagpieSyncSection {
  * Managed via Renovate-style Onboarding and Sync PRs (never holds Fly Sprite checkpoint IDs).
  */
 export interface MagpieRepoConfig {
-  readonly gateway?: MagpieGatewaySection;
   readonly model: string;
+  readonly api?: MagpieApiKind;
   readonly allowUsers?: readonly string[];
   readonly decision?: MagpieDecisionSection;
   readonly reply?: MagpieReplySection;
@@ -64,6 +58,7 @@ export interface MagpieRepoConfig {
 
 export const DEFAULT_SYNC_INTERVAL_MINUTES = 3;
 export const DEFAULT_MAGPIE_GATEWAY_URL = "http://magpie-gateway.flycast";
+export const DEFAULT_MAGPIE_API: MagpieApiKind = "openai-completions";
 export const DEFAULT_DEBOUNCE_MS = 2500;
 export const DEFAULT_MAX_STEERS_PER_TURN = 3;
 export const DEFAULT_DECISION_TIMEOUT_MS = 15_000;
@@ -74,6 +69,7 @@ export const MAGPIE_CONFIG_PATH = ".github/magpie.yaml";
 
 const VALID_APIS = new Set<MagpieApiKind>([
   "anthropic-messages",
+  "google-generative-ai",
   "openai-completions",
   "openai-responses",
 ]);
@@ -100,7 +96,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 /**
  * Parse `.github/magpie.yaml` from a repository.
- * Backward compatible with minimal `model: <name>`, while supporting `gateway` and `sync`.
+ * Backward compatible with minimal `model: <name>`, while supporting top-level `api` and `sync`.
  */
 export function parseMagpieYaml(raw: string): MagpieRepoConfig {
   const parsed: unknown = parseYaml(raw);
@@ -113,38 +109,17 @@ export function parseMagpieYaml(raw: string): MagpieRepoConfig {
     throw new Error(`${MAGPIE_CONFIG_PATH} must define a non-empty string \`model\` field`);
   }
 
-  let gateway: MagpieGatewaySection | undefined;
-  if (parsed.gateway !== undefined) {
-    if (!isPlainRecord(parsed.gateway)) {
-      throw new Error(`${MAGPIE_CONFIG_PATH} \`gateway\` must be a mapping`);
+  let api: MagpieApiKind | undefined;
+  if (parsed.api !== undefined) {
+    if (
+      typeof parsed.api !== "string" ||
+      !VALID_APIS.has(parsed.api.trim() as MagpieApiKind)
+    ) {
+      throw new Error(
+        `${MAGPIE_CONFIG_PATH} \`api\` must be one of: ${Array.from(VALID_APIS).join(", ")}`,
+      );
     }
-    const url =
-      typeof parsed.gateway.url === "string" && parsed.gateway.url.trim().length > 0
-        ? parsed.gateway.url.trim()
-        : undefined;
-    const token =
-      typeof parsed.gateway.token === "string" && parsed.gateway.token.trim().length > 0
-        ? parsed.gateway.token.trim()
-        : undefined;
-    let api: MagpieApiKind | undefined;
-    if (parsed.gateway.api !== undefined) {
-      if (
-        typeof parsed.gateway.api !== "string" ||
-        !VALID_APIS.has(parsed.gateway.api.trim() as MagpieApiKind)
-      ) {
-        throw new Error(
-          `${MAGPIE_CONFIG_PATH} gateway.api must be one of: ${Array.from(VALID_APIS).join(", ")}`,
-        );
-      }
-      api = parsed.gateway.api.trim() as MagpieApiKind;
-    }
-    if (url || token || api) {
-      gateway = {
-        ...(url ? { url } : {}),
-        ...(token ? { token } : {}),
-        ...(api ? { api } : {}),
-      };
-    }
+    api = parsed.api.trim() as MagpieApiKind;
   }
 
   let intervalMinutes = DEFAULT_SYNC_INTERVAL_MINUTES;
@@ -373,8 +348,8 @@ export function parseMagpieYaml(raw: string): MagpieRepoConfig {
   }
 
   return {
-    ...(gateway ? { gateway } : {}),
     model: rawModel.trim(),
+    ...(api ? { api } : {}),
     ...(allowUsers !== undefined ? { allowUsers } : {}),
     ...(decision !== undefined ? { decision } : {}),
     ...(reply !== undefined ? { reply } : {}),
@@ -388,15 +363,10 @@ export function parseMagpieYaml(raw: string): MagpieRepoConfig {
 export function serializeMagpieYaml(config: MagpieRepoConfig): string {
   const doc: Record<string, unknown> = {};
 
-  if (config.gateway && (config.gateway.url || config.gateway.token || config.gateway.api)) {
-    const gw: Record<string, string> = {};
-    if (config.gateway.url) gw.url = config.gateway.url;
-    if (config.gateway.token) gw.token = config.gateway.token;
-    if (config.gateway.api) gw.api = config.gateway.api;
-    doc.gateway = gw;
-  }
-
   doc.model = config.model;
+  if (config.api !== undefined) {
+    doc.api = config.api;
+  }
 
   if (config.allowUsers !== undefined) {
     doc.allow_users = [...config.allowUsers];
@@ -466,7 +436,10 @@ export function inferMagpieApi(modelId: string): MagpieApiKind {
   if (normalized.startsWith("claude") || normalized.includes("/claude")) {
     return "anthropic-messages";
   }
-  return "openai-completions";
+  if (normalized.startsWith("gemini") || normalized.includes("/gemini")) {
+    return "google-generative-ai";
+  }
+  return DEFAULT_MAGPIE_API;
 }
 
 /** Infer the decision model wire protocol from a model identifier. */
@@ -502,13 +475,6 @@ export function normalizeGatewayRootUrl(rawUrl: string): string {
   return stripped.endsWith("/v1") ? stripped.slice(0, -3) : stripped;
 }
 
-export function resolveGatewayToken(
-  repoConfig: MagpieRepoConfig,
-  env: Record<string, string | undefined> = process.env,
-): string | undefined {
-  return repoConfig.gateway?.token?.trim() || env.MAGPIE_GATEWAY_KEY?.trim() || undefined;
-}
-
 /**
  * Resolve the gateway URL, wire protocol, and model parameters for `magpie-gateway`.
  */
@@ -516,11 +482,10 @@ export function resolveGatewayConfig(
   repoConfig: MagpieRepoConfig,
   env: Record<string, string | undefined> = process.env,
 ): ResolvedGatewayConfig {
-  const rawGatewayUrl =
-    repoConfig.gateway?.url ?? env.MAGPIE_GATEWAY_URL ?? DEFAULT_MAGPIE_GATEWAY_URL;
+  const rawGatewayUrl = env.MAGPIE_GATEWAY_URL ?? DEFAULT_MAGPIE_GATEWAY_URL;
   const rootUrl = normalizeGatewayRootUrl(rawGatewayUrl);
 
-  const explicitApi = repoConfig.gateway?.api ?? env.MAGPIE_GATEWAY_API?.trim();
+  const explicitApi = repoConfig.api ?? env.MAGPIE_GATEWAY_API?.trim();
   let api: MagpieApiKind;
   if (explicitApi) {
     if (!VALID_APIS.has(explicitApi as MagpieApiKind)) {
@@ -533,7 +498,15 @@ export function resolveGatewayConfig(
     api = inferMagpieApi(repoConfig.model);
   }
 
-  const baseUrl = api === "anthropic-messages" ? rootUrl : `${rootUrl}/v1`;
+  // `anthropic-messages` targets the gateway root (`/v1/messages`), OpenAI-compatible
+  // protocols target `/v1`, and the Gemini protocol targets `/v1beta` because `pi-ai`
+  // treats the model base URL as version-inclusive (it stops appending an API version).
+  const baseUrl =
+    api === "anthropic-messages"
+      ? rootUrl
+      : api === "google-generative-ai"
+        ? `${rootUrl}/v1beta`
+        : `${rootUrl}/v1`;
 
   return {
     providerId: "magpie-gateway",

@@ -12,7 +12,7 @@ import {
   commitAndPushChanges,
   resolvePublishTarget,
   syncRepoToTarget,
-} from "../src/runner/git-workspace.js";
+} from "../../src/runner/git-workspace.js";
 
 const execFile = promisify(execFileCb);
 

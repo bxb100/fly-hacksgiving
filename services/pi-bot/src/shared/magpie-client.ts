@@ -4,7 +4,9 @@ import { fetchWithRetry } from "./http.js";
 
 function normalizeRootUrl(rawUrl: string): string {
   const stripped = rawUrl.trim().replace(/\/+$/, "");
-  return stripped.endsWith("/v1") ? stripped.slice(0, -3) : stripped;
+  // Chat protocol base URLs may carry a version path (`/v1`, `/v1beta`); the library,
+  // MCP Hub, and model-list endpoints always hang off the gateway root.
+  return stripped.replace(/\/(?:v1|v1beta)$/, "");
 }
 
 export interface MagpieSkillBundle {

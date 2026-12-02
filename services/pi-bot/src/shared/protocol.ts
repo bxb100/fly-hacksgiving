@@ -1,5 +1,6 @@
 export type MagpieApiKind =
   | "anthropic-messages"
+  | "google-generative-ai"
   | "openai-completions"
   | "openai-responses";
 

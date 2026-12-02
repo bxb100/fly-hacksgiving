@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { executeRailpackPlan, parseRailpackPlan } from "../src/runner/railpack.js";
+import { executeRailpackPlan, parseRailpackPlan } from "../../src/runner/railpack.js";
 
 describe("Railpack native plan executor", () => {
   it("executes file, globalPath, exec, and local copy steps and exports env.json/env.sh", async () => {

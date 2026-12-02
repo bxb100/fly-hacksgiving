@@ -1,4 +1,5 @@
 model: group/auto
+api: openai-completions
 decision:
   enabled: true
   api: system-one

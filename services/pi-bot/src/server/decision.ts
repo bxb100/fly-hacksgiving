@@ -5,7 +5,6 @@ import {
   inferDecisionApi,
   type MagpieRepoConfig,
   normalizeGatewayRootUrl,
-  resolveGatewayToken,
   type DecisionApiKind,
 } from "./magpie-config.js";
 import type { GitHubPermissionLevel } from "../shared/protocol.js";
@@ -292,15 +291,8 @@ export function resolveRepoDecisionConfig(
   const enabled = repoConfig?.decision?.enabled ?? env.decisionEnabled;
   const model = repoConfig?.decision?.model ?? env.decisionModel;
   const api = repoConfig?.decision?.api ?? env.decisionApi;
-  const url =
-    repoConfig?.decision?.url ??
-    repoConfig?.gateway?.url ??
-    env.magpieGatewayUrl;
-  const token =
-    repoConfig?.decision?.token ??
-    (repoConfig
-      ? resolveGatewayToken(repoConfig, { MAGPIE_GATEWAY_KEY: env.magpieGatewayKey })
-      : env.magpieGatewayKey);
+  const url = repoConfig?.decision?.url ?? env.magpieGatewayUrl;
+  const token = repoConfig?.decision?.token ?? env.magpieGatewayKey;
   const timeoutMs = repoConfig?.decision?.timeoutMs ?? env.decisionTimeoutMs;
 
   if (!enabled || !model || !token) {

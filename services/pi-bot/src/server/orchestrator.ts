@@ -37,7 +37,6 @@ import {
   type MagpieSteerRules,
   parseMagpieYaml,
   resolveGatewayConfig,
-  resolveGatewayToken,
 } from "./magpie-config.js";
 import { buildAgentPrompt, buildSteerPrompt } from "./prompts.js";
 import { SpriteRuntime } from "./sprite-runtime.js";
@@ -647,9 +646,7 @@ export class JobOrchestrator {
       MAGPIE_GATEWAY_URL: this.deps.env.magpieGatewayUrl,
       MAGPIE_GATEWAY_API: this.deps.env.magpieGatewayApi,
     });
-    const gatewayToken = resolveGatewayToken(repoConfig, {
-      MAGPIE_GATEWAY_KEY: this.deps.env.magpieGatewayKey,
-    });
+    const gatewayToken = this.deps.env.magpieGatewayKey;
 
     const { sprite } = await this.deps.sprites.ensureSprite(p.repoFullName);
     const runnerHash = await this.runtime.computeRunnerHash();
@@ -811,12 +808,10 @@ export class JobOrchestrator {
         MAGPIE_GATEWAY_URL: this.deps.env.magpieGatewayUrl,
         MAGPIE_GATEWAY_API: this.deps.env.magpieGatewayApi,
       });
-      const gatewayToken = resolveGatewayToken(repoConfig, {
-        MAGPIE_GATEWAY_KEY: this.deps.env.magpieGatewayKey,
-      });
+      const gatewayToken = this.deps.env.magpieGatewayKey;
       if (!gatewayToken) {
         throw new Error(
-          `Missing gateway token: configure \`gateway.token\` in \`${MAGPIE_CONFIG_PATH}\` or \`MAGPIE_GATEWAY_KEY\` on pi-bot.`,
+          "Missing gateway token: configure `MAGPIE_GATEWAY_KEY` on pi-bot.",
         );
       }
 

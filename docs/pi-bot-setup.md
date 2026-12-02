@@ -22,10 +22,10 @@ Deploy `services/pi-bot` on Fly.io to run a `@bot` coding agent backed by **Fly 
 Repositories are onboarded and kept in sync through Renovate-style Pull Requests:
 
 ```yaml
-gateway:
-  url: http://magpie-gateway.flycast
-  token: sk-magpie-key-...
 model: claude-sonnet-4-6
+# Wire protocol for agent runs; inferred from the model name when omitted
+# (claude* -> anthropic-messages, gemini* -> google-generative-ai, else openai-completions)
+api: anthropic-messages # anthropic-messages | google-generative-ai | openai-completions | openai-responses
 allow_users:
   - alice
   - 123456
@@ -139,20 +139,18 @@ Create a GitHub App with:
 - **Flycast (default)**: `MAGPIE_GATEWAY_URL=http://magpie-gateway.flycast` routes every control-plane and Sprite gateway call through Fly Proxy. The first request wakes a suspended Machine, and the open SSE stream keeps it awake. `magpie-gateway` uses `auto_stop_machines = "suspend"`, `auto_start_machines = true`, and `min_machines_running = 0`.
 - **Warm-up**: `pi-bot` sends a best-effort `GET /v1/models` to the gateway (right before syncing the Magpie library during base-snapshot rebuilds, and concurrently with post-restore task preparation before runner dispatch) and logs `gateway_prewarm`. A cold-start delay therefore happens off the critical model path; failure is logged and does not abort the job.
 - **Direct 6PN fallback**: `http://magpie-gateway.internal:3425` bypasses Fly Proxy and avoids its 30-second `TCP_USER_TIMEOUT`, but direct `.internal` traffic is invisible to Fly auto-stop and cannot wake a suspended Machine. Use it only when `magpie-gateway` is kept warm with `min_machines_running = 1`.
-- **Gateway Key**: Set `MAGPIE_GATEWAY_KEY` (`sk-magpie-key-...`) as a Fly secret on `pi-bot` (used for onboarding and as fallback when `.github/magpie.yaml` omits `gateway.token`).
+- **Gateway Key**: Set `MAGPIE_GATEWAY_KEY` (`sk-magpie-key-...`) as a Fly secret on `pi-bot` (gateway URL and token are configured via deployment environment variables, not `.github/magpie.yaml`).
 
 ### Gateway Warmth and Timeouts
 
 - `services/magpie/fly.toml` sets `[http_service.http_options] idle_timeout = 600` so long model streams can go longer than Fly's default 60 seconds between chunks. This does **not** lift Fly Proxy's separate, non-configurable 30-second `TCP_USER_TIMEOUT`; keep draining the SSE response so the receive window does not stay at zero.
 - `min_machines_running = 0` lets Fly suspend the gateway after roughly five minutes without proxy-visible traffic. The next Flycast request auto-starts it; `pi-bot` prewarms the gateway before Sprite dispatch to move that latency off the model path.
-- A `.github/magpie.yaml` that explicitly sets `gateway.url` overrides the bot default. Remove or update old `http://magpie-gateway.internal:3425` values when switching an existing repository to Flycast.
 - A `machine became reachable in 3.4s` line in `fly logs` is a Fly Machine cold-start measurement, not model latency. pi-bot's own model stream timeout is 120 seconds, so a 3-second cold start does not require a timeout change.
 
 ### Operational Tuning Variables
 
 - `MAGPIE_DEFAULT_MODEL`: default model written into Onboarding PRs (falls back to `GET /v1/magpie/agent-models` / `GET /v1/models`, then `claude-sonnet-4-6`).
 - `MAGPIE_AGENT_ID` (default `pi`): agent ID queried from `/v1/magpie/agent-models`.
-- `BOT_ONBOARDING_INCLUDE_TOKEN` (default `true`): include `gateway.token` in generated Onboarding PR `.github/magpie.yaml`.
 - `PI_BOT_SYNC_TICK_SECONDS` (default `30`): scheduler tick interval for scanning due repositories.
 - `PI_BOT_CONCURRENCY` (default `2`): concurrent repository workers (jobs within the same repository remain strictly serialized).
 - `PI_BOT_JOB_MAX_ATTEMPTS` (default `3`): crash-loop limit before marking an interrupted/expired job as failed.

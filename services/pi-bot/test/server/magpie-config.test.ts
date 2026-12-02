@@ -1,15 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  DEFAULT_MAGPIE_API,
   DEFAULT_MAGPIE_GATEWAY_URL,
   DEFAULT_SYNC_INTERVAL_MINUTES,
   inferDecisionApi,
   inferMagpieApi,
   parseMagpieYaml,
   resolveGatewayConfig,
-  resolveGatewayToken,
   serializeMagpieYaml,
-} from "../src/server/magpie-config.js";
+} from "../../src/server/magpie-config.js";
 
 describe("parseMagpieYaml & serializeMagpieYaml", () => {
   it("parses minimal model configuration with default 3-minute sync interval", () => {
@@ -25,14 +25,10 @@ describe("parseMagpieYaml & serializeMagpieYaml", () => {
     expect(cfg.model).toBe("gpt-5.2");
   });
 
-  it("round-trips full Renovate-style configuration with gateway token and sync state", () => {
+  it("round-trips full Renovate-style configuration with top-level api and sync state", () => {
     const serialized = serializeMagpieYaml({
-      gateway: {
-        url: "http://magpie-gateway.flycast",
-        token: "sk-magpie-key-repo",
-        api: "anthropic-messages",
-      },
       model: "claude-sonnet-4-6",
+      api: "anthropic-messages",
       sync: {
         intervalMinutes: 5,
         libraryEtag: '"abc123"',
@@ -42,15 +38,13 @@ describe("parseMagpieYaml & serializeMagpieYaml", () => {
       },
     });
     expect(serialized).not.toContain("checkpoint");
+    expect(serialized).not.toContain("gateway:");
+    expect(serialized).toContain("model: claude-sonnet-4-6\napi: anthropic-messages\n");
 
     const parsed = parseMagpieYaml(serialized);
     expect(parsed).toEqual({
-      gateway: {
-        url: "http://magpie-gateway.flycast",
-        token: "sk-magpie-key-repo",
-        api: "anthropic-messages",
-      },
       model: "claude-sonnet-4-6",
+      api: "anthropic-messages",
       sync: {
         intervalMinutes: 5,
         libraryEtag: '"abc123"',
@@ -59,6 +53,30 @@ describe("parseMagpieYaml & serializeMagpieYaml", () => {
         mcpToolsHash: "deadbeef",
       },
     });
+  });
+
+  it("ignores legacy gateway blocks without throwing and reads top-level api", () => {
+    const parsed = parseMagpieYaml(
+      [
+        "gateway:",
+        "  url: http://legacy.invalid:3425",
+        "  token: sk-legacy-token",
+        "  api: anthropic-messages",
+        "model: group/auto",
+        "api: openai-completions",
+      ].join("\n"),
+    );
+    expect(parsed).toEqual({
+      model: "group/auto",
+      api: "openai-completions",
+      sync: { intervalMinutes: DEFAULT_SYNC_INTERVAL_MINUTES },
+    });
+
+    const resolved = resolveGatewayConfig(parsed, {
+      MAGPIE_GATEWAY_URL: "http://magpie-gateway.flycast",
+    });
+    expect(resolved.baseUrl).toBe("http://magpie-gateway.flycast/v1");
+    expect(resolved.api).toBe("openai-completions");
   });
 
   it("rejects missing, invalid model, or non-positive sync.interval_minutes", () => {
@@ -162,16 +180,18 @@ describe("parseMagpieYaml & serializeMagpieYaml", () => {
   });
 });
 
-describe("resolveGatewayConfig & resolveGatewayToken", () => {
+describe("resolveGatewayConfig", () => {
   it("defaults to Flycast private URL and infers anthropic-messages for Claude models", () => {
+    expect(DEFAULT_MAGPIE_API).toBe("openai-completions");
     expect(inferMagpieApi("claude-sonnet-4-6")).toBe("anthropic-messages");
+    expect(inferMagpieApi("group/auto")).toBe("openai-completions");
     const resolved = resolveGatewayConfig(parseMagpieYaml("model: claude-sonnet-4-6\n"), {});
     expect(resolved.api).toBe("anthropic-messages");
     expect(resolved.baseUrl).toBe(DEFAULT_MAGPIE_GATEWAY_URL);
     expect(resolved.modelId).toBe("claude-sonnet-4-6");
   });
 
-  it("prefers gateway settings and token from .github/magpie.yaml over env fallbacks", () => {
+  it("uses MAGPIE_GATEWAY_URL from env and ignores legacy gateway.url in YAML", () => {
     const cfg = parseMagpieYaml(
       [
         "gateway:",
@@ -181,13 +201,10 @@ describe("resolveGatewayConfig & resolveGatewayToken", () => {
       ].join("\n"),
     );
     const resolved = resolveGatewayConfig(cfg, {
-      MAGPIE_GATEWAY_URL: "https://fallback.example",
+      MAGPIE_GATEWAY_URL: "https://env-gateway.example",
     });
     expect(resolved.api).toBe("openai-completions");
-    expect(resolved.baseUrl).toBe("http://magpie-gateway.internal:3425/v1");
-    expect(
-      resolveGatewayToken(cfg, { MAGPIE_GATEWAY_KEY: "sk-magpie-key-from-env" }),
-    ).toBe("sk-magpie-key-from-yaml");
+    expect(resolved.baseUrl).toBe("https://env-gateway.example/v1");
   });
 
   it("respects explicit MAGPIE_GATEWAY_API override and strips duplicate /v1", () => {
@@ -206,5 +223,34 @@ describe("resolveGatewayConfig & resolveGatewayToken", () => {
     expect(resolved.contextWindow).toBe(128000);
     expect(resolved.maxTokens).toBe(8192);
     expect(resolved.reasoning).toBe(false);
+  });
+
+  it("infers google-generative-ai for Gemini models and targets the /v1beta base URL", () => {
+    expect(inferMagpieApi("gemini-3.1-pro-preview")).toBe("google-generative-ai");
+    expect(inferMagpieApi("google/gemini-3.1-pro-preview")).toBe("google-generative-ai");
+    expect(inferMagpieApi("gpt-5.2")).toBe("openai-completions");
+    expect(inferMagpieApi("anthropic/claude-opus-4-6")).toBe("anthropic-messages");
+
+    const inferred = resolveGatewayConfig(parseMagpieYaml("model: gemini-3.1-pro-preview\n"), {});
+    expect(inferred.api).toBe("google-generative-ai");
+    expect(inferred.baseUrl).toBe(`${DEFAULT_MAGPIE_GATEWAY_URL}/v1beta`);
+  });
+
+  it("lets top-level api explicitly pin the wire protocol regardless of model name and env", () => {
+    const explicit = resolveGatewayConfig(
+      parseMagpieYaml(
+        [
+          "model: claude-sonnet-4-6",
+          "api: google-generative-ai",
+        ].join("\n"),
+      ),
+      { MAGPIE_GATEWAY_API: "openai-completions" },
+    );
+    expect(explicit.api).toBe("google-generative-ai");
+    expect(explicit.baseUrl).toBe(`${DEFAULT_MAGPIE_GATEWAY_URL}/v1beta`);
+
+    expect(() =>
+      parseMagpieYaml("model: claude-sonnet-4-6\napi: gemini\n"),
+    ).toThrow(/`api` must be one of/);
   });
 });

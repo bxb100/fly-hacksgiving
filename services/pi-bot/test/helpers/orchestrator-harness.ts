@@ -454,7 +454,6 @@ export function makeEnv(
     magpieGatewayApi: undefined,
     magpieDefaultModel: undefined,
     magpieAgentId: "pi",
-    onboardingIncludeToken: true,
     syncPollTickSeconds: 30,
     botTrigger: "/pi",
     botAutoPublish: "pr",

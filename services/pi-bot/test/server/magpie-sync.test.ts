@@ -6,19 +6,19 @@ import path from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { ControlDb } from "../src/server/db.js";
-import type { BotEnv } from "../src/server/env.js";
-import { warmMagpieGateway } from "../src/server/gateway-warm.js";
-import { GitHubAppClient } from "../src/server/github-app.js";
+import { ControlDb } from "../../src/server/db.js";
+import type { BotEnv } from "../../src/server/env.js";
+import { warmMagpieGateway } from "../../src/server/gateway-warm.js";
+import { GitHubAppClient } from "../../src/server/github-app.js";
 import {
   MAGPIE_SYNC_BRANCH,
   MagpieSyncManager,
   ONBOARDING_BRANCH,
   RECHECK_BOX_UNCHECKED,
   RECHECK_MARKER,
-} from "../src/server/magpie-sync.js";
-import type { JobOrchestrator } from "../src/server/orchestrator.js";
-import { MAGPIE_CONFIG_PATH, parseMagpieYaml } from "../src/server/magpie-config.js";
+} from "../../src/server/magpie-sync.js";
+import type { JobOrchestrator } from "../../src/server/orchestrator.js";
+import { MAGPIE_CONFIG_PATH, parseMagpieYaml } from "../../src/server/magpie-config.js";
 
 class MockGitHubForSync extends GitHubAppClient {
   readonly files = new Map<string, string>();
@@ -186,7 +186,6 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
       magpieGatewayApi: undefined,
       magpieDefaultModel: undefined,
       magpieAgentId: "pi",
-      onboardingIncludeToken: true,
       syncPollTickSeconds: 30,
       botTrigger: "/pi",
       botAutoPublish: "pr",
@@ -236,12 +235,17 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
     expect(push1.action).toBe("onboarded");
     expect(push1.prNumber).toBe(1);
     const onboardedYaml = github.files.get(`${ONBOARDING_BRANCH}:${MAGPIE_CONFIG_PATH}`)!;
+    expect(onboardedYaml).not.toContain("gateway:");
+    expect(onboardedYaml).not.toContain("sk-magpie-key-sync");
     const onboardedCfg = parseMagpieYaml(onboardedYaml);
     expect(onboardedCfg.model).toBe("group/smart");
-    expect(onboardedCfg.gateway?.token).toBe("sk-magpie-key-sync");
+    expect(onboardedCfg.api).toBe("openai-completions");
     expect(onboardedCfg.sync.intervalMinutes).toBe(3);
     expect(onboardedCfg.sync.libraryEtag).toBe('"lib-v1"');
     expect(onboardedCfg.sync.skills).toEqual(["alpha"]);
+    expect(github.openedPrs[0]?.body).toContain("override via `api`");
+    expect(github.openedPrs[0]?.body).not.toContain("gateway.api");
+    expect(github.openedPrs[0]?.body).not.toContain("Gateway URL");
 
     // 2. Closing onboarding PR without merge marks ignored + posts checkbox comment
     const closeRes = await syncMgr.handlePullRequestClosed({
@@ -334,10 +338,12 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
     expect(drift.drifted).toBe(true);
     expect(drift.prNumber).toBe(2);
     const syncYaml = github.files.get(`${MAGPIE_SYNC_BRANCH}:${MAGPIE_CONFIG_PATH}`)!;
+    expect(syncYaml).not.toContain("gateway:");
+    expect(syncYaml).not.toContain("sk-magpie-key-sync");
     const syncCfg = parseMagpieYaml(syncYaml);
+    expect(syncCfg.api).toBe("openai-completions");
     expect(syncCfg.sync.libraryEtag).toBe('"lib-v2"');
     expect(syncCfg.sync.skills).toEqual(["alpha", "beta"]);
-    expect(syncCfg.gateway?.token).toBe("sk-magpie-key-sync");
     expect(syncCfg.allowUsers).toEqual(["778899"]);
     expect(syncCfg.decision).toEqual({
       enabled: true,
@@ -397,14 +403,20 @@ describe("magpie gateway warm-up", () => {
       fetchImpl,
       timeoutMs: 500,
     });
+    const r4 = await warmMagpieGateway("http://magpie-gateway.flycast/v1beta", {
+      fetchImpl,
+      timeoutMs: 500,
+    });
 
     expect(r1).toMatchObject({ ok: true, attempts: 1, status: 401 });
     expect(r2).toMatchObject({ ok: true, attempts: 1, status: 401 });
     expect(r3).toMatchObject({ ok: true, attempts: 1, status: 401 });
+    expect(r4).toMatchObject({ ok: true, attempts: 1, status: 401 });
     expect(urls).toEqual([
       "http://magpie-gateway.flycast/v1/models",
       "http://magpie-gateway.flycast/v1/models",
       "https://proxy.example.com/llm/v1/models",
+      "http://magpie-gateway.flycast/v1/models",
     ]);
     expect(bodyCanceled).toBe(true);
   });

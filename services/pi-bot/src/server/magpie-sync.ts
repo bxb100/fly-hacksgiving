@@ -2,10 +2,10 @@ import { MagpieRemoteClient } from "../shared/magpie-client.js";
 import {
   DEFAULT_SYNC_INTERVAL_MINUTES,
   MAGPIE_CONFIG_PATH,
+  inferMagpieApi,
   type MagpieRepoConfig,
   parseMagpieYaml,
   resolveGatewayConfig,
-  resolveGatewayToken,
   serializeMagpieYaml,
 } from "./magpie-config.js";
 import { isAuthorizedAuthor } from "./triggers.js";
@@ -52,7 +52,7 @@ function buildOnboardingPrBody(config: MagpieRepoConfig): string {
     "",
     "### Configuration Summary",
     `- **Model**: \`${config.model}\``,
-    `- **Gateway URL**: \`${config.gateway?.url ?? "(bot default)"}\``,
+    `- **Protocol**: \`${config.api ?? inferMagpieApi(config.model)}\` (override via \`api\`)`,
     `- **Sync interval**: every \`${config.sync.intervalMinutes}\` minute(s)`,
     `- **Magpie Library ETag**: \`${config.sync.libraryEtag ?? "(not fetched)"}\``,
     "",
@@ -179,14 +179,17 @@ export class MagpieSyncManager {
       }
     }
 
-    return {
-      gateway: {
-        url: gatewayUrl,
-        ...(this.deps.env.onboardingIncludeToken && gatewayToken
-          ? { token: gatewayToken }
-          : {}),
+    const resolvedGateway = resolveGatewayConfig(
+      { model, sync: { intervalMinutes: DEFAULT_SYNC_INTERVAL_MINUTES } },
+      {
+        MAGPIE_GATEWAY_URL: gatewayUrl,
+        MAGPIE_GATEWAY_API: this.deps.env.magpieGatewayApi,
       },
+    );
+
+    return {
       model,
+      api: resolvedGateway.api,
       sync: {
         intervalMinutes: DEFAULT_SYNC_INTERVAL_MINUTES,
         ...(libraryEtag ? { libraryEtag } : {}),
@@ -480,9 +483,7 @@ export class MagpieSyncManager {
       MAGPIE_GATEWAY_URL: this.deps.env.magpieGatewayUrl,
       MAGPIE_GATEWAY_API: this.deps.env.magpieGatewayApi,
     });
-    const token = resolveGatewayToken(currentConfig, {
-      MAGPIE_GATEWAY_KEY: this.deps.env.magpieGatewayKey,
-    });
+    const token = this.deps.env.magpieGatewayKey;
     if (!token) {
       return { drifted: false };
     }
@@ -517,8 +518,8 @@ export class MagpieSyncManager {
     }
 
     const nextConfig: MagpieRepoConfig = {
-      ...(currentConfig.gateway ? { gateway: currentConfig.gateway } : {}),
       model: currentConfig.model,
+      ...(currentConfig.api ? { api: currentConfig.api } : {}),
       ...(currentConfig.allowUsers ? { allowUsers: currentConfig.allowUsers } : {}),
       ...(currentConfig.decision ? { decision: currentConfig.decision } : {}),
       ...(currentConfig.reply ? { reply: currentConfig.reply } : {}),

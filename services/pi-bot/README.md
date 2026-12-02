@@ -17,6 +17,9 @@ Add `.github/magpie.yaml` to each repository:
 
 ```yaml
 model: claude-sonnet-4-6
+# Wire protocol for agent runs; inferred from the model name when omitted
+# (claude* -> anthropic-messages, gemini* -> google-generative-ai, else openai-completions)
+api: anthropic-messages # anthropic-messages | google-generative-ai | openai-completions | openai-responses
 allow_users:
   - alice
   - 123456
@@ -33,6 +36,15 @@ reply:
   debounce_ms: 2500
   in_flight_mode: rerun # or "steer"
 ```
+
+Protocol mapping to `magpie-gateway` endpoints:
+
+| `api` | Gateway base URL | Example models |
+| :- | :- | :- |
+| `anthropic-messages` | `http://magpie-gateway.flycast` (`/v1/messages`) | `claude-sonnet-4-6` |
+| `google-generative-ai` | `http://magpie-gateway.flycast/v1beta` (`:streamGenerateContent`) | `gemini-3.1-pro-preview` |
+| `openai-completions` | `http://magpie-gateway.flycast/v1` (`/chat/completions`) | `gpt-5.2`, `deepseek-v4` |
+| `openai-responses` | `http://magpie-gateway.flycast/v1` (`/responses`) | `gpt-5.2` |
 
 ## Development & Verification
 
