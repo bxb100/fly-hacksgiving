@@ -207,4 +207,34 @@ describe("resolveGatewayConfig & resolveGatewayToken", () => {
     expect(resolved.maxTokens).toBe(8192);
     expect(resolved.reasoning).toBe(false);
   });
+
+  it("infers google-generative-ai for Gemini models and targets the /v1beta base URL", () => {
+    expect(inferMagpieApi("gemini-3.1-pro-preview")).toBe("google-generative-ai");
+    expect(inferMagpieApi("google/gemini-3.1-pro-preview")).toBe("google-generative-ai");
+    expect(inferMagpieApi("gpt-5.2")).toBe("openai-completions");
+    expect(inferMagpieApi("anthropic/claude-opus-4-6")).toBe("anthropic-messages");
+
+    const inferred = resolveGatewayConfig(parseMagpieYaml("model: gemini-3.1-pro-preview\n"), {});
+    expect(inferred.api).toBe("google-generative-ai");
+    expect(inferred.baseUrl).toBe(`${DEFAULT_MAGPIE_GATEWAY_URL}/v1beta`);
+  });
+
+  it("lets gateway.api explicitly pin the wire protocol regardless of model name", () => {
+    const explicit = resolveGatewayConfig(
+      parseMagpieYaml(
+        [
+          "gateway:",
+          "  api: google-generative-ai",
+          "model: claude-sonnet-4-6",
+        ].join("\n"),
+      ),
+      {},
+    );
+    expect(explicit.api).toBe("google-generative-ai");
+    expect(explicit.baseUrl).toBe(`${DEFAULT_MAGPIE_GATEWAY_URL}/v1beta`);
+
+    expect(() =>
+      parseMagpieYaml("gateway:\n  api: gemini\nmodel: claude-sonnet-4-6\n"),
+    ).toThrow(/gateway.api must be one of/);
+  });
 });

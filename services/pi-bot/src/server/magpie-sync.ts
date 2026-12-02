@@ -2,6 +2,7 @@ import { MagpieRemoteClient } from "../shared/magpie-client.js";
 import {
   DEFAULT_SYNC_INTERVAL_MINUTES,
   MAGPIE_CONFIG_PATH,
+  inferMagpieApi,
   type MagpieRepoConfig,
   parseMagpieYaml,
   resolveGatewayConfig,
@@ -52,6 +53,7 @@ function buildOnboardingPrBody(config: MagpieRepoConfig): string {
     "",
     "### Configuration Summary",
     `- **Model**: \`${config.model}\``,
+    `- **Protocol**: \`${config.gateway?.api ?? inferMagpieApi(config.model)}\` (override via \`gateway.api\`)`,
     `- **Gateway URL**: \`${config.gateway?.url ?? "(bot default)"}\``,
     `- **Sync interval**: every \`${config.sync.intervalMinutes}\` minute(s)`,
     `- **Magpie Library ETag**: \`${config.sync.libraryEtag ?? "(not fetched)"}\``,

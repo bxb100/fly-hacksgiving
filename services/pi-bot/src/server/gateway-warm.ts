@@ -32,11 +32,8 @@ function buildGatewayProbeUrl(gatewayUrl: string): string {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`unsupported protocol: ${parsed.protocol}`);
   }
-  let basePath = parsed.pathname.replace(/\/+$/, "");
-  if (basePath.endsWith("/v1")) {
-    basePath = basePath.slice(0, -3);
-  }
-  parsed.pathname = `${basePath}/v1/models`;
+  // Probe from the gateway root regardless of chat protocol version suffix (`/v1`, `/v1beta`).
+  parsed.pathname = parsed.pathname.replace(/\/+$/, "").replace(/\/(?:v1|v1beta)$/, "") + "/v1/models";
   parsed.search = "";
   parsed.hash = "";
   return parsed.toString();

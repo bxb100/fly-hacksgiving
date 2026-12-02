@@ -397,14 +397,20 @@ describe("magpie gateway warm-up", () => {
       fetchImpl,
       timeoutMs: 500,
     });
+    const r4 = await warmMagpieGateway("http://magpie-gateway.flycast/v1beta", {
+      fetchImpl,
+      timeoutMs: 500,
+    });
 
     expect(r1).toMatchObject({ ok: true, attempts: 1, status: 401 });
     expect(r2).toMatchObject({ ok: true, attempts: 1, status: 401 });
     expect(r3).toMatchObject({ ok: true, attempts: 1, status: 401 });
+    expect(r4).toMatchObject({ ok: true, attempts: 1, status: 401 });
     expect(urls).toEqual([
       "http://magpie-gateway.flycast/v1/models",
       "http://magpie-gateway.flycast/v1/models",
       "https://proxy.example.com/llm/v1/models",
+      "http://magpie-gateway.flycast/v1/models",
     ]);
     expect(bodyCanceled).toBe(true);
   });

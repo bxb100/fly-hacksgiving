@@ -25,6 +25,9 @@ Repositories are onboarded and kept in sync through Renovate-style Pull Requests
 gateway:
   url: http://magpie-gateway.flycast
   token: sk-magpie-key-...
+  # Wire protocol for agent runs; inferred from the model name when omitted
+  # (claude* -> anthropic-messages, gemini* -> google-generative-ai, else openai-completions)
+  api: anthropic-messages # anthropic-messages | google-generative-ai | openai-completions | openai-responses
 model: claude-sonnet-4-6
 allow_users:
   - alice

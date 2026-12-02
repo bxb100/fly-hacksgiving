@@ -1,5 +1,6 @@
 import type { Model } from "@earendil-works/pi-ai";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
+import { googleGenerativeAIApi } from "@earendil-works/pi-ai/api/google-generative-ai.lazy";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { createProvider, type Provider } from "@earendil-works/pi-ai/models";
@@ -8,6 +9,7 @@ import type { MagpieApiKind, ResolvedGatewayConfig } from "../shared/protocol.js
 
 const API_FACTORIES = {
   "anthropic-messages": anthropicMessagesApi,
+  "google-generative-ai": googleGenerativeAIApi,
   "openai-completions": openAICompletionsApi,
   "openai-responses": openAIResponsesApi,
 } as const;
@@ -50,7 +52,9 @@ export function createMagpieProvider(
           return {
             auth: {
               apiKey: effectiveKey,
-              ...(config.api === "anthropic-messages"
+              // Anthropic (`x-api-key`) and Gemini (`x-goog-api-key`) clients convey the
+              // key natively; OpenAI-compatible protocols need the Bearer header.
+              ...(config.api === "anthropic-messages" || config.api === "google-generative-ai"
                 ? {}
                 : { headers: { Authorization: `Bearer ${effectiveKey}` } }),
             },
