@@ -5,11 +5,11 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { ControlDb } from "../src/server/db.js";
-import { MAGPIE_CONFIG_PATH } from "../src/server/magpie-config.js";
-import { JobOrchestrator } from "../src/server/orchestrator.js";
-import type { SpriteBackend } from "../src/server/sprites.js";
-import { createWebhookServer } from "../src/server/webhook.js";
+import { ControlDb } from "../../src/server/db.js";
+import { MAGPIE_CONFIG_PATH } from "../../src/server/magpie-config.js";
+import { JobOrchestrator } from "../../src/server/orchestrator.js";
+import type { SpriteBackend } from "../../src/server/sprites.js";
+import { createWebhookServer } from "../../src/server/webhook.js";
 import {
   AsyncFakeSprite,
   createOrUpdateSqliteBuf,
@@ -17,7 +17,7 @@ import {
   FakeSprite,
   makeEnv,
   postSignedWebhook,
-} from "./helpers/orchestrator-harness.js";
+} from "../helpers/orchestrator-harness.js";
 
 describe("JobOrchestrator async dispatch, token refresh, and permission escalation", () => {
   it("dispatches async detached Sprite sessions, survives pi-bot restarts, handles callback wakeup + idempotency + cross-restart steer, and reconciles missed/crashed sessions", async () => {

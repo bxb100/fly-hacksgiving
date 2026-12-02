@@ -74,6 +74,7 @@ export const MAGPIE_CONFIG_PATH = ".github/magpie.yaml";
 
 const VALID_APIS = new Set<MagpieApiKind>([
   "anthropic-messages",
+  "google-generative-ai",
   "openai-completions",
   "openai-responses",
 ]);
@@ -466,6 +467,9 @@ export function inferMagpieApi(modelId: string): MagpieApiKind {
   if (normalized.startsWith("claude") || normalized.includes("/claude")) {
     return "anthropic-messages";
   }
+  if (normalized.startsWith("gemini") || normalized.includes("/gemini")) {
+    return "google-generative-ai";
+  }
   return "openai-completions";
 }
 
@@ -533,7 +537,15 @@ export function resolveGatewayConfig(
     api = inferMagpieApi(repoConfig.model);
   }
 
-  const baseUrl = api === "anthropic-messages" ? rootUrl : `${rootUrl}/v1`;
+  // `anthropic-messages` targets the gateway root (`/v1/messages`), OpenAI-compatible
+  // protocols target `/v1`, and the Gemini protocol targets `/v1beta` because `pi-ai`
+  // treats the model base URL as version-inclusive (it stops appending an API version).
+  const baseUrl =
+    api === "anthropic-messages"
+      ? rootUrl
+      : api === "google-generative-ai"
+        ? `${rootUrl}/v1beta`
+        : `${rootUrl}/v1`;
 
   return {
     providerId: "magpie-gateway",

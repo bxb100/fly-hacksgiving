@@ -3,7 +3,7 @@ import http from "node:http";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { GitHubAppClient } from "../src/server/github-app.js";
+import { GitHubAppClient } from "../../src/server/github-app.js";
 
 describe("GitHubAppClient (@octokit/auth-app)", () => {
   let server: http.Server;
