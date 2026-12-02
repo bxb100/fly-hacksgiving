@@ -5,19 +5,19 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { ControlDb } from "../src/server/db.js";
-import { MAGPIE_CONFIG_PATH } from "../src/server/magpie-config.js";
-import { JobOrchestrator } from "../src/server/orchestrator.js";
-import type { SpriteBackend, SpriteExecOptions, SpriteExecOutput } from "../src/server/sprites.js";
-import { createWebhookServer, waitForPendingTriage } from "../src/server/webhook.js";
-import type { RunnerTaskResult } from "../src/shared/protocol.js";
+import { ControlDb } from "../../src/server/db.js";
+import { MAGPIE_CONFIG_PATH } from "../../src/server/magpie-config.js";
+import { JobOrchestrator } from "../../src/server/orchestrator.js";
+import type { SpriteBackend, SpriteExecOptions, SpriteExecOutput } from "../../src/server/sprites.js";
+import { createWebhookServer, waitForPendingTriage } from "../../src/server/webhook.js";
+import type { RunnerTaskResult } from "../../src/shared/protocol.js";
 import {
   AsyncFakeSprite,
   FakeGitHubAppClient,
   FakeSprite,
   makeEnv,
   postSignedWebhook,
-} from "./helpers/orchestrator-harness.js";
+} from "../helpers/orchestrator-harness.js";
 
 describe("JobOrchestrator routing, debounce, and in-flight steering", () => {
   it("applies programmatic policy, repo allow_users, System One slow-path triage, and 2.5s debounce merge", async () => {

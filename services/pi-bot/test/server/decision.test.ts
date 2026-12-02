@@ -4,7 +4,7 @@ import {
   classifyMessageSlowPath,
   evaluatePermissionDecision,
   findProgrammaticPermissionApproval,
-} from "../src/server/decision.js";
+} from "../../src/server/decision.js";
 
 describe("classifyMessageSlowPath", () => {
   const baseInput = {

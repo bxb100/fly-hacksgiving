@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { MagpieRemoteClient } from "../src/shared/magpie-client.js";
+import { MagpieRemoteClient } from "../../src/shared/magpie-client.js";
 
 describe("MagpieRemoteClient", () => {
   it("normalizes protocol version suffixes off the gateway root URL", () => {

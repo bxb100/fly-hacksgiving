@@ -5,18 +5,18 @@ import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
-import { ControlDb } from "../src/server/db.js";
-import { MAGPIE_CONFIG_PATH } from "../src/server/magpie-config.js";
-import { MagpieSyncManager } from "../src/server/magpie-sync.js";
-import { JobOrchestrator } from "../src/server/orchestrator.js";
-import type { SpriteBackend } from "../src/server/sprites.js";
-import { createWebhookServer } from "../src/server/webhook.js";
+import { ControlDb } from "../../src/server/db.js";
+import { MAGPIE_CONFIG_PATH } from "../../src/server/magpie-config.js";
+import { MagpieSyncManager } from "../../src/server/magpie-sync.js";
+import { JobOrchestrator } from "../../src/server/orchestrator.js";
+import type { SpriteBackend } from "../../src/server/sprites.js";
+import { createWebhookServer } from "../../src/server/webhook.js";
 import {
   createOrUpdateSqliteBuf,
   FakeGitHubAppClient,
   FakeSprite,
   makeEnv,
-} from "./helpers/orchestrator-harness.js";
+} from "../helpers/orchestrator-harness.js";
 
 describe("Webhook + ControlDb + JobOrchestrator", () => {
   it("verifies signatures, syncs Magpie library, refreshes snapshot on PR merge, continues Issue branch, persists atomic SQLite, and protects fork PRs", async () => {

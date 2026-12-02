@@ -17,7 +17,7 @@ import {
   type SpriteExecOptions,
   type SpriteExecOutput,
   type SpriteInstance,
-} from "../src/server/sprites.js";
+} from "../../src/server/sprites.js";
 
 function makeCheckpointStream(
   messages: Array<{ type: string; data?: string; error?: string }>,
@@ -259,7 +259,7 @@ describe("Sprites adapter & toolkit", () => {
     const runnerPath = path.join(tmpDir, "runner.mjs");
     await fs.writeFile(runnerPath, "console.log('ok');", "utf8");
 
-    const pkgRaw = await fs.readFile(path.resolve(import.meta.dirname, "../package.json"), "utf8");
+    const pkgRaw = await fs.readFile(path.resolve(import.meta.dirname, "../../package.json"), "utf8");
     const pkgJson = JSON.parse(pkgRaw) as { dependencies: Record<string, string> };
 
     const written = new Map<string, string>();

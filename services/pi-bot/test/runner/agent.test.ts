@@ -15,10 +15,10 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 
-import { executeAgentTask, GithubTokenManager } from "../src/runner/agent.js";
-import { requestGithubTokenRefresh, runTaskCommand } from "../src/runner/cli.js";
-import { cloneBaseRepo } from "../src/runner/git-workspace.js";
-import { createMagpieProvider } from "../src/runner/provider.js";
+import { executeAgentTask, GithubTokenManager } from "../../src/runner/agent.js";
+import { requestGithubTokenRefresh, runTaskCommand } from "../../src/runner/cli.js";
+import { cloneBaseRepo } from "../../src/runner/git-workspace.js";
+import { createMagpieProvider } from "../../src/runner/provider.js";
 
 const execFile = promisify(execFileCb);
 
@@ -1532,7 +1532,7 @@ describe("pi-durable agent runner with magpie-gateway", () => {
               },
             );
             const parsed = (await resp.json()) as Awaited<
-              ReturnType<typeof import("../src/runner/cli.js").requestGithubTokenPermissions>
+              ReturnType<typeof import("../../src/runner/cli.js").requestGithubTokenPermissions>
             >;
             if (input.permissions.actions === "write") {
               firstPermResultText = JSON.stringify(parsed);

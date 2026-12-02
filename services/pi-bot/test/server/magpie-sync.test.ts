@@ -6,19 +6,19 @@ import path from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { ControlDb } from "../src/server/db.js";
-import type { BotEnv } from "../src/server/env.js";
-import { warmMagpieGateway } from "../src/server/gateway-warm.js";
-import { GitHubAppClient } from "../src/server/github-app.js";
+import { ControlDb } from "../../src/server/db.js";
+import type { BotEnv } from "../../src/server/env.js";
+import { warmMagpieGateway } from "../../src/server/gateway-warm.js";
+import { GitHubAppClient } from "../../src/server/github-app.js";
 import {
   MAGPIE_SYNC_BRANCH,
   MagpieSyncManager,
   ONBOARDING_BRANCH,
   RECHECK_BOX_UNCHECKED,
   RECHECK_MARKER,
-} from "../src/server/magpie-sync.js";
-import type { JobOrchestrator } from "../src/server/orchestrator.js";
-import { MAGPIE_CONFIG_PATH, parseMagpieYaml } from "../src/server/magpie-config.js";
+} from "../../src/server/magpie-sync.js";
+import type { JobOrchestrator } from "../../src/server/orchestrator.js";
+import { MAGPIE_CONFIG_PATH, parseMagpieYaml } from "../../src/server/magpie-config.js";
 
 class MockGitHubForSync extends GitHubAppClient {
   readonly files = new Map<string, string>();

@@ -2,7 +2,7 @@ import http from "node:http";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { GitHubConnectorClient } from "../src/runner/github-connector.js";
+import { GitHubConnectorClient } from "../../src/runner/github-connector.js";
 
 describe("GitHubConnectorClient (hybrid tokenless Sprites Connector)", () => {
   let server: http.Server;

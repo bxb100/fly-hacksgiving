@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { createMagpieProvider } from "../src/runner/provider.js";
-import type { MagpieApiKind, ResolvedGatewayConfig } from "../src/shared/protocol.js";
+import { createMagpieProvider } from "../../src/runner/provider.js";
+import type { MagpieApiKind, ResolvedGatewayConfig } from "../../src/shared/protocol.js";
 
 function gatewayConfig(api: MagpieApiKind, baseUrl: string): ResolvedGatewayConfig {
   return {

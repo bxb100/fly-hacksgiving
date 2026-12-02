@@ -9,7 +9,7 @@ import {
   resolveGatewayConfig,
   resolveGatewayToken,
   serializeMagpieYaml,
-} from "../src/server/magpie-config.js";
+} from "../../src/server/magpie-config.js";
 
 describe("parseMagpieYaml & serializeMagpieYaml", () => {
   it("parses minimal model configuration with default 3-minute sync interval", () => {

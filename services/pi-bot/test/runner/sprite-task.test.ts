@@ -6,7 +6,7 @@ import {
   spriteTaskName,
   startSpriteTaskKeepalive,
   type SpriteTaskRequest,
-} from "../src/runner/sprite-task.js";
+} from "../../src/runner/sprite-task.js";
 
 interface RequestCall {
   readonly method: "PUT" | "DELETE";
