@@ -13,6 +13,7 @@ import { createWebhookServer, waitForPendingTriage } from "../../src/server/webh
 import type { RunnerTaskResult } from "../../src/shared/protocol.js";
 import {
   AsyncFakeSprite,
+  createOrUpdateSqliteBuf,
   FakeGitHubAppClient,
   FakeSprite,
   makeEnv,
@@ -31,6 +32,7 @@ describe("JobOrchestrator routing, debounce, and in-flight steering", () => {
 
     const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
     const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    github.fileContents.set(`main:${MAGPIE_CONFIG_PATH}`, "model: claude-sonnet-4-6\n");
     github.fileContents.set(
       `main:${MAGPIE_CONFIG_PATH}`,
       [
@@ -259,6 +261,7 @@ describe("JobOrchestrator routing, debounce, and in-flight steering", () => {
     const env = makeEnv(tmpDir, runnerPath, pem);
     const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
     const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    github.fileContents.set(`main:${MAGPIE_CONFIG_PATH}`, "model: claude-sonnet-4-6\n");
 
     let releaseTurn: (() => void) | undefined;
     let nextSteeredIds: string[] = [];
@@ -524,5 +527,555 @@ describe("JobOrchestrator routing, debounce, and in-flight steering", () => {
     await orchestrator.stop();
     db.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe("JobOrchestrator session reset (/pi reset)", () => {
+  it("resets host and sprite sessions for authorized users and ignores unauthorized reset requests", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-reset-idle-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const env = makeEnv(tmpDir, runnerPath, pem);
+
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    github.fileContents.set(`main:${MAGPIE_CONFIG_PATH}`, "model: claude-sonnet-4-6\n");
+    const sprite = new FakeSprite("pi-acme-app-reset");
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites: { ensureSprite: async () => ({ sprite, created: false }) },
+      fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      toolkitInstaller: async () => {},
+      log: () => {},
+    });
+
+    const hostDbPath = db.threadDbPath("acme", "app", 22);
+    const { buf } = await createOrUpdateSqliteBuf(undefined, "poisoned-turn", 5);
+    await fs.writeFile(hostDbPath, buf);
+    await fs.writeFile(`${hostDbPath}-wal`, Buffer.from("wal"));
+    await fs.writeFile(`${hostDbPath}-shm`, Buffer.from("shm"));
+    db.upsertThread({ repoFullName: "acme/app", issueNumber: 22, sessionRevision: 5, sessionBytes: buf.byteLength });
+    db.upsertRepoSprite({
+      repoFullName: "acme/app",
+      spriteName: sprite.name,
+      baseCheckpointId: "v1",
+      repoRev: "base-sha-1",
+      magpieLibraryEtag: "etag-1",
+      runnerHash: "hash",
+      defaultBranch: "main",
+    });
+    db.insertThreadMessage({
+      payload: {
+        kind: "mention",
+        deliveryId: "cand-22-1",
+        installationId: 1,
+        owner: "acme",
+        repo: "app",
+        repoFullName: "acme/app",
+        issueNumber: 22,
+        isPullRequest: false,
+        title: "Issue 22",
+        issueBody: "body",
+        actor: "alice",
+        userPrompt: "buffered note",
+        viaTrigger: false,
+        triggerItemType: "issue_comment",
+        triggerCommentId: 100,
+      },
+      rawBody: "buffered note",
+      level: "candidate",
+      status: "buffered",
+    });
+    await sprite.writeFile("/var/lib/pi-bot/session.sqlite", buf);
+    await sprite.writeFile("/var/lib/pi-bot/session.sqlite-wal", Buffer.from("wal"));
+
+    const server = createWebhookServer({ env, db, github, orchestrator, log: () => {} });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Failed to bind server");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const makeCommentBody = (
+        commentId: number,
+        login: string,
+        assoc: string,
+        text: string,
+      ) => ({
+        action: "created",
+        installation: { id: 1 },
+        repository: {
+          name: "app",
+          full_name: "acme/app",
+          default_branch: "main",
+          owner: { login: "acme" },
+        },
+        issue: { number: 22, title: "Issue 22", body: "body", user: { login: "alice" } },
+        comment: {
+          id: commentId,
+          body: text,
+          user: { login, type: "User" },
+          author_association: assoc,
+        },
+      });
+
+      const unauthResp = await postSignedWebhook({
+        baseUrl,
+        secret: env.githubWebhookSecret,
+        event: "issue_comment",
+        deliveryId: "del-reset-unauth",
+        body: makeCommentBody(101, "outsider", "CONTRIBUTOR", "/pi reset"),
+      });
+      expect(unauthResp.status).toBe(200);
+      expect(await unauthResp.json()).toEqual({ ignored: true });
+      expect(db.getThread("acme/app", 22)).toBeDefined();
+      await expect(fs.access(hostDbPath)).resolves.toBeUndefined();
+
+      const resetResp = await postSignedWebhook({
+        baseUrl,
+        secret: env.githubWebhookSecret,
+        event: "issue_comment",
+        deliveryId: "del-reset-auth",
+        body: makeCommentBody(102, "alice", "OWNER", "/pi reset"),
+      });
+      expect(resetResp.status).toBe(200);
+      const resetJson = (await resetResp.json()) as Record<string, unknown>;
+      expect(resetJson).toMatchObject({
+        accepted: true,
+        reset: true,
+        hadSessionFile: true,
+        hadThreadRecord: true,
+        cancelledJobIds: [],
+        consumedMessages: 1,
+        clearedSpriteSession: true,
+      });
+
+      expect(db.getThread("acme/app", 22)).toBeUndefined();
+      expect(db.listThreadMessages("acme/app", 22, ["buffered"])).toHaveLength(0);
+      await expect(fs.access(hostDbPath)).rejects.toThrow();
+      await expect(fs.access(`${hostDbPath}-wal`)).rejects.toThrow();
+      await expect(fs.access(`${hostDbPath}-shm`)).rejects.toThrow();
+      expect(await sprite.readFile("/var/lib/pi-bot/session.sqlite")).toBeNull();
+      expect(await sprite.readFile("/var/lib/pi-bot/session.sqlite-wal")).toBeNull();
+
+      expect(github.comments).toHaveLength(1);
+      expect(github.comments[0]?.body).toContain("### pi-bot session reset");
+      expect(github.reactions.some((r) => r.reaction === "rocket")).toBe(true);
+
+      // Redelivery with the same deliveryId is deduplicated.
+      const redeliveryResp = await postSignedWebhook({
+        baseUrl,
+        secret: env.githubWebhookSecret,
+        event: "issue_comment",
+        deliveryId: "del-reset-auth",
+        body: makeCommentBody(102, "alice", "OWNER", "/pi reset"),
+      });
+      expect(redeliveryResp.status).toBe(202);
+      expect(await redeliveryResp.json()).toEqual({ accepted: true, enqueued: false });
+      expect(github.comments).toHaveLength(1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await orchestrator.stop();
+      db.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("cancels an in-flight job on the same issue without resurrecting its session, and preserves shared sprite when another issue runs", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-reset-inflight-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const env = makeEnv(tmpDir, runnerPath, pem, { concurrency: 2 });
+
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    github.fileContents.set(`main:${MAGPIE_CONFIG_PATH}`, "model: claude-sonnet-4-6\n");
+
+    let releaseIssue22Exec!: () => void;
+    const issue22Started = new Promise<void>((resolve) => {
+      releaseIssue22Exec = resolve;
+    });
+    let resolveExec22!: () => void;
+
+    class SlowResetFakeSprite extends FakeSprite {
+      override async execFile(
+        file: string,
+        args: readonly string[],
+        options?: SpriteExecOptions,
+      ): Promise<SpriteExecOutput> {
+        if (args.includes("run-task")) {
+          const taskRaw = this.files.get("/var/lib/pi-bot/task.json")?.toString("utf8");
+          const task = taskRaw ? (JSON.parse(taskRaw) as { issueNumber?: number }) : undefined;
+          if (task?.issueNumber === 22) {
+            const { buf } = await createOrUpdateSqliteBuf(undefined, "stale-in-flight", 9);
+            this.files.set("/var/lib/pi-bot/session.sqlite", buf);
+            releaseIssue22Exec();
+            await new Promise<void>((resolve) => {
+              resolveExec22 = resolve;
+              options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+            throw new Error("Aborted by reset");
+          }
+        }
+        return await super.execFile(file, args, options);
+      }
+    }
+
+    const sprite = new SlowResetFakeSprite("pi-acme-app-slow");
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites: { ensureSprite: async () => ({ sprite, created: false }) },
+      fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      toolkitInstaller: async () => {},
+      log: () => {},
+    });
+
+    const dispatched22 = await orchestrator.handleExplicitRequest({
+      kind: "mention",
+      deliveryId: "del-22-slow",
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 22,
+      isPullRequest: false,
+      title: "Issue 22",
+      issueBody: "body",
+      actor: "alice",
+      userPrompt: "work on 22",
+      viaTrigger: true,
+      triggerItemType: "issue_comment",
+      triggerCommentId: 200,
+    });
+
+    await issue22Started;
+
+    const resetResult = await orchestrator.resetThreadSession({
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 22,
+      actor: "alice",
+      deliveryId: "del-reset-22-live",
+      installationId: 1,
+      reactionTarget: { kind: "issue_comment", commentId: 201 },
+    });
+    resolveExec22?.();
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(resetResult.cancelledJobIds).toEqual([dispatched22.jobId!]);
+    expect(resetResult.clearedSpriteSession).toBe(true);
+    expect(db.getJob(dispatched22.jobId!)?.status).toBe("failed");
+    expect(db.getThread("acme/app", 22)).toBeUndefined();
+    const hostDb22 = db.threadDbPath("acme", "app", 22);
+    await expect(fs.access(hostDb22)).rejects.toThrow();
+    expect(await sprite.readFile("/var/lib/pi-bot/session.sqlite")).toBeNull();
+    expect(github.comments).toHaveLength(1);
+    expect(github.comments[0]?.body).toContain("### pi-bot session reset");
+
+    // Verify resetting issue 23 while issue 24 is running leaves the shared Sprite session intact.
+    const { buf: buf23 } = await createOrUpdateSqliteBuf(undefined, "issue-23", 2);
+    const hostDb23 = db.threadDbPath("acme", "app", 23);
+    await fs.writeFile(hostDb23, buf23);
+    db.upsertThread({ repoFullName: "acme/app", issueNumber: 23, sessionRevision: 2, sessionBytes: buf23.byteLength });
+
+    const { buf: buf24 } = await createOrUpdateSqliteBuf(undefined, "issue-24-active", 3);
+    await sprite.writeFile("/var/lib/pi-bot/session.sqlite", buf24);
+    const running24 = db.enqueueJob({
+      kind: "mention",
+      deliveryId: "del-24-running",
+      installationId: 1,
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 24,
+      isPullRequest: false,
+      title: "Issue 24",
+      issueBody: "body",
+      actor: "alice",
+      userPrompt: "work on 24",
+      viaTrigger: true,
+      triggerItemType: "issue_comment",
+      triggerCommentId: 202,
+    });
+    const claimed24 = db.claimNextJob(900);
+    expect(claimed24?.id).toBe(running24.id);
+    db.markJobDispatched(running24.id, {
+      remoteSessionId: "sess-24",
+      callbackTokenHash: "hash-24",
+      leaseSeconds: 900,
+      dispatchMeta: {
+        startedAtMs: Date.now(),
+        inFlightMode: "steer",
+        actors: ["alice"],
+        steersInjected: 0,
+        allowedPublishBranch: null,
+        debounceMs: 0,
+      },
+    });
+
+    const reset23 = await orchestrator.resetThreadSession({
+      owner: "acme",
+      repo: "app",
+      repoFullName: "acme/app",
+      issueNumber: 23,
+      actor: "alice",
+      deliveryId: "del-reset-23",
+    });
+
+    expect(reset23.hadSessionFile).toBe(true);
+    expect(reset23.hadThreadRecord).toBe(true);
+    expect(reset23.clearedSpriteSession).toBe(false);
+    await expect(fs.access(hostDb23)).rejects.toThrow();
+    expect(await sprite.readFile("/var/lib/pi-bot/session.sqlite")).not.toBeNull();
+
+    await orchestrator.stop();
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe("JobOrchestrator failed-run session quarantine", () => {
+  it("preserves healthy host session on sync failure/throw, prunes archives to 3, and clears sprite session", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-quarantine-sync-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const env = makeEnv(tmpDir, runnerPath, pem, { concurrency: 1 });
+
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    github.fileContents.set(`main:${MAGPIE_CONFIG_PATH}`, "model: claude-sonnet-4-6\n");
+
+    let nextMode: "fail_output" | "throw_exec" | "succeed" = "fail_output";
+    let failCount = 0;
+
+    class QuarantineFakeSprite extends FakeSprite {
+      override async execFile(
+        file: string,
+        args: readonly string[],
+        options?: SpriteExecOptions,
+      ): Promise<SpriteExecOutput> {
+        if (!args.includes("run-task")) {
+          return await super.execFile(file, args, options);
+        }
+        const taskRaw = this.files.get("/var/lib/pi-bot/task.json")?.toString("utf8");
+        const task = JSON.parse(taskRaw ?? "{}") as {
+          requestId?: string;
+          deliveryId?: string;
+          callback?: { jobId?: number; attempt?: number };
+        };
+        this.seenPayloads.push(task as never);
+
+        const prior = this.files.get("/var/lib/pi-bot/session.sqlite");
+        if (nextMode === "succeed") {
+          const updated = await createOrUpdateSqliteBuf(prior, `ok-${task.requestId}`);
+          this.files.set("/var/lib/pi-bot/session.sqlite", updated.buf);
+          const out: RunnerTaskResult = {
+            success: true,
+            response: `Recovered turn ${updated.turnCount}`,
+            syncMethod: "none",
+          };
+          this.files.set("/var/lib/pi-bot/output.json", Buffer.from(JSON.stringify(out), "utf8"));
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+
+        failCount += 1;
+        const poisoned = await createOrUpdateSqliteBuf(prior, `poison-${failCount}`, 10 + failCount);
+        this.files.set("/var/lib/pi-bot/session.sqlite", poisoned.buf);
+
+        if (nextMode === "throw_exec") {
+          throw new Error(`Simulated exec throw ${failCount}`);
+        }
+
+        const failOut: RunnerTaskResult = {
+          success: false,
+          response: `Simulated model loop ${failCount}`,
+          error: `Runaway tool call loop ${failCount}`,
+          syncMethod: "none",
+        };
+        this.files.set("/var/lib/pi-bot/output.json", Buffer.from(JSON.stringify(failOut), "utf8"));
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+    }
+
+    const sprite = new QuarantineFakeSprite("pi-acme-app-quarantine");
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites: { ensureSprite: async () => ({ sprite, created: false }) },
+      fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      toolkitInstaller: async () => {},
+      log: () => {},
+    });
+
+    const hostDbPath = db.threadDbPath("acme", "app", 30);
+    const healthy = await createOrUpdateSqliteBuf(undefined, "healthy-base", 2);
+    await fs.writeFile(hostDbPath, healthy.buf);
+    db.upsertThread({
+      repoFullName: "acme/app",
+      issueNumber: 30,
+      sessionRevision: 2,
+      sessionBytes: healthy.buf.byteLength,
+    });
+
+    const runIssue30 = async (deliveryId: string, prompt: string): Promise<number> => {
+      const res = await orchestrator.handleExplicitRequest({
+        kind: "mention",
+        deliveryId,
+        installationId: 1,
+        owner: "acme",
+        repo: "app",
+        repoFullName: "acme/app",
+        issueNumber: 30,
+        isPullRequest: false,
+        title: "Issue 30",
+        issueBody: "body",
+        actor: "alice",
+        userPrompt: prompt,
+        viaTrigger: true,
+        triggerItemType: "issue_comment",
+        triggerCommentId: 300,
+      });
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const job = db.getJob(res.jobId!);
+        if (job && (job.status === "done" || job.status === "failed")) {
+          return res.jobId!;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error(`Timed out waiting for job ${res.jobId}`);
+    };
+
+    try {
+      // 4 failed runs (mix of failure output and thrown execFile) -> main host DB must stay at rev 2, max 3 archives kept.
+      nextMode = "fail_output";
+      const j1 = await runIssue30("del-q-1", "attempt 1");
+      const j2 = await runIssue30("del-q-2", "attempt 2");
+      nextMode = "throw_exec";
+      const j3 = await runIssue30("del-q-3", "attempt 3");
+      const j4 = await runIssue30("del-q-4", "attempt 4");
+
+      expect(db.getThread("acme/app", 30)?.sessionRevision).toBe(2);
+      const currentHostBuf = await fs.readFile(hostDbPath);
+      expect(currentHostBuf.equals(healthy.buf)).toBe(true);
+      expect(await sprite.readFile("/var/lib/pi-bot/session.sqlite")).toBeNull();
+
+      const files = await fs.readdir(path.dirname(hostDbPath));
+      const archives = files.filter((f) => f.startsWith(`${path.basename(hostDbPath)}.failed.job-`));
+      expect(archives).toHaveLength(3);
+      expect(archives).not.toContain(`${path.basename(hostDbPath)}.failed.job-${j1}.sqlite`);
+      expect(archives).toContain(`${path.basename(hostDbPath)}.failed.job-${j2}.sqlite`);
+      expect(archives).toContain(`${path.basename(hostDbPath)}.failed.job-${j3}.sqlite`);
+      expect(archives).toContain(`${path.basename(hostDbPath)}.failed.job-${j4}.sqlite`);
+
+      // Next successful turn resumes cleanly from healthy rev 2 -> rev 3 (2 turns total, not poisoned rev 10+).
+      nextMode = "succeed";
+      await runIssue30("del-q-5", "succeed now");
+      expect(db.getThread("acme/app", 30)?.sessionRevision).toBe(3);
+      expect(github.comments.at(-1)?.body).toContain("Recovered turn 2");
+    } finally {
+      await orchestrator.stop();
+      db.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("quarantines failed async dispatched runs during callback finalization without overwriting host session", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-bot-quarantine-async-"));
+    const runnerPath = path.join(tmpDir, "runner.mjs");
+    await fs.writeFile(runnerPath, "console.log('runner');", "utf8");
+
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+    const env = makeEnv(tmpDir, runnerPath, pem, {
+      execMode: "async",
+      callbackBaseUrl: "http://127.0.0.1:8080",
+    });
+
+    const db = new ControlDb(tmpDir, { maxAttempts: env.jobMaxAttempts });
+    const github = new FakeGitHubAppClient({ appId: "999", privateKeyPem: pem });
+    github.fileContents.set(`main:${MAGPIE_CONFIG_PATH}`, "model: claude-sonnet-4-6\n");
+    const sprite = new AsyncFakeSprite("pi-acme-app-q-async");
+    const orchestrator = new JobOrchestrator({
+      env,
+      db,
+      github,
+      sprites: { ensureSprite: async () => ({ sprite, created: false }) },
+      fetchImpl: async () => new Response("Not Found", { status: 404 }),
+      toolkitInstaller: async () => {},
+      log: () => {},
+    });
+
+    const hostDbPath = db.threadDbPath("acme", "app", 31);
+    const healthy = await createOrUpdateSqliteBuf(undefined, "healthy-async", 2);
+    await fs.writeFile(hostDbPath, healthy.buf);
+    db.upsertThread({
+      repoFullName: "acme/app",
+      issueNumber: 31,
+      sessionRevision: 2,
+      sessionBytes: healthy.buf.byteLength,
+    });
+
+    try {
+      const req = await orchestrator.handleExplicitRequest({
+        kind: "mention",
+        deliveryId: "del-qa-1",
+        installationId: 1,
+        owner: "acme",
+        repo: "app",
+        repoFullName: "acme/app",
+        issueNumber: 31,
+        isPullRequest: false,
+        title: "Issue 31",
+        issueBody: "body",
+        actor: "alice",
+        userPrompt: "fail async",
+        viaTrigger: true,
+        triggerItemType: "issue_comment",
+        triggerCommentId: 310,
+      });
+
+      await new Promise((r) => setTimeout(r, 80));
+      const poisoned = await createOrUpdateSqliteBuf(healthy.buf, "poisoned-async", 9);
+      await sprite.writeFile("/var/lib/pi-bot/session.sqlite", poisoned.buf);
+      const failResult: RunnerTaskResult = {
+        success: false,
+        response: "Async failure",
+        error: "Runaway tool call loop",
+        jobId: req.jobId!,
+        attempt: 1,
+        deliveryId: "del-qa-1",
+      };
+      await sprite.writeFile("/var/lib/pi-bot/output.json", JSON.stringify(failResult));
+
+      const outcome = await orchestrator.finalizeDispatchedJob(req.jobId!, {
+        exitCode: 1,
+        source: "reconcile",
+      });
+      expect(outcome).toBe("failed");
+      expect(db.getThread("acme/app", 31)?.sessionRevision).toBe(2);
+      expect((await fs.readFile(hostDbPath)).equals(healthy.buf)).toBe(true);
+      await expect(fs.access(`${hostDbPath}.failed.job-${req.jobId!}.sqlite`)).resolves.toBeUndefined();
+      expect(await sprite.readFile("/var/lib/pi-bot/session.sqlite")).toBeNull();
+    } finally {
+      await orchestrator.stop();
+      db.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

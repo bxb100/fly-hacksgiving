@@ -92,7 +92,7 @@ export interface MentionJobPayload {
   readonly reviewCommentDiffHunk?: string;
 }
 
-export type ThreadMessageLevel = "explicit_request" | "candidate";
+export type ThreadMessageLevel = "explicit_request" | "candidate" | "reset";
 
 export type ThreadMessageStatus =
   | "pending"
@@ -735,7 +735,7 @@ export class ControlDb {
     readonly payload: MentionJobPayload;
     readonly rawBody?: string;
     readonly level: ThreadMessageLevel;
-    readonly status: Extract<ThreadMessageStatus, "pending" | "buffered">;
+    readonly status: Extract<ThreadMessageStatus, "pending" | "buffered" | "consumed">;
     readonly jobId?: number | null;
   }): { inserted: boolean; id?: number } {
     const p = input.payload;
@@ -1699,6 +1699,79 @@ export class ControlDb {
       lastPublishedUrl,
       updatedAt,
     };
+  }
+
+  /**
+   * Atomically cancel active/queued jobs, retire pending thread messages, and remove
+   * durable session metadata for `(repoFullName, issueNumber)`.
+   */
+  resetThreadState(
+    repoFullName: string,
+    issueNumber: number,
+    reason: string,
+  ): {
+    readonly hadThreadRecord: boolean;
+    readonly cancelledJobs: readonly JobRecord[];
+    readonly consumedMessages: number;
+  } {
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT id, delivery_id, repo_full_name, status, phase, attempt, run_after,
+                  lease_expires_at, heartbeat_at, payload_json, error, published_sha,
+                  published_url, duration_ms, remote_session_id, callback_token_hash,
+                  dispatch_meta_json, created_at, updated_at
+           FROM jobs
+           WHERE repo_full_name = ? AND issue_number = ? AND status IN ('queued', 'running')`,
+        )
+        .all(repoFullName, issueNumber) as Array<Parameters<ControlDb["mapJobRow"]>[0]>;
+      const cancelledJobs = rows.map((row) => this.mapJobRow(row));
+
+      this.db
+        .prepare(
+          `UPDATE jobs
+           SET status = 'failed', phase = 'failed', lease_expires_at = NULL,
+               error = ?, updated_at = ?
+           WHERE repo_full_name = ? AND issue_number = ? AND status IN ('queued', 'running')`,
+        )
+        .run(reason, now, repoFullName, issueNumber);
+
+      const msgResult = this.db
+        .prepare(
+          `UPDATE thread_messages
+           SET status = 'consumed', updated_at = ?
+           WHERE repo_full_name = ? AND issue_number = ?
+             AND status IN ('pending', 'buffered', 'in_flight')`,
+        )
+        .run(now, repoFullName, issueNumber);
+
+      const threadResult = this.db
+        .prepare("DELETE FROM threads WHERE repo_full_name = ? AND issue_number = ?")
+        .run(repoFullName, issueNumber);
+
+      this.db.exec("COMMIT");
+      return {
+        hadThreadRecord: Number(threadResult.changes) > 0,
+        cancelledJobs,
+        consumedMessages: Number(msgResult.changes),
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  hasRunningJobForOtherIssue(repoFullName: string, issueNumber: number): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found FROM jobs
+         WHERE repo_full_name = ? AND issue_number != ? AND status = 'running'
+         LIMIT 1`,
+      )
+      .get(repoFullName, issueNumber) as { found?: number } | undefined;
+    return row?.found === 1;
   }
 
   close(): void {

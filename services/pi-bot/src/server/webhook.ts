@@ -6,7 +6,11 @@ import {
   parseMagpieYaml,
 } from "./magpie-config.js";
 import { parseGithubPermissionsMap } from "../shared/protocol.js";
-import { extractMentionPrompt, isAuthorizedAuthor } from "./triggers.js";
+import {
+  extractMentionPrompt,
+  isAuthorizedAuthor,
+  isResetSessionCommand,
+} from "./triggers.js";
 import type { ControlDb, MentionJobPayload } from "./db.js";
 import {
   classifyMessageSlowPath,
@@ -324,6 +328,10 @@ export function evaluateWebhookJob(
       kind: "ignored",
       reason: `unauthorized_author (user=${msg.actor}, type=${msg.actorType ?? "unknown"}, assoc=${msg.actorAssociation ?? "NONE"})`,
     };
+  }
+
+  if (isResetSessionCommand(msg.rawBody, env.botTrigger)) {
+    return { kind: "ignored", reason: "reset_command" };
   }
 
   const prompt = extractMentionPrompt(msg.rawBody, env.botTrigger);
@@ -851,6 +859,36 @@ export function createWebhookServer(deps: {
           `[pi-bot] webhook ignored: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} reason=unauthorized_author (user=${msg.actor}, type=${msg.actorType ?? "unknown"}, assoc=${msg.actorAssociation ?? "NONE"})`,
         );
         writeJson(res, 200, { ignored: true });
+        return;
+      }
+
+      // 6b. Programmatic control command: authorized `<trigger> reset` clears the thread session.
+      if (isResetSessionCommand(msg.rawBody, deps.env.botTrigger)) {
+        const resetPayload = messageToJobPayload(msg, msg.rawBody.trim(), true);
+        deps.db.insertThreadMessage({
+          payload: resetPayload,
+          rawBody: msg.rawBody,
+          level: "reset",
+          status: "consumed",
+        });
+        const resetResult = await deps.orchestrator.resetThreadSession({
+          owner: msg.repo.owner.login,
+          repo: msg.repo.name,
+          repoFullName: msg.repo.full_name,
+          issueNumber: msg.issueNumber,
+          actor: msg.actor,
+          deliveryId: msg.deliveryId,
+          installationId: msg.installationId,
+          reactionTarget: reactionTargetOf(resetPayload),
+        });
+        log(
+          `[pi-bot] webhook session_reset: event=${eventLabel} delivery=${deliveryId} target=${targetLabel} actor=${msg.actor} hadSessionFile=${resetResult.hadSessionFile} hadThreadRecord=${resetResult.hadThreadRecord} cancelledJobs=${resetResult.cancelledJobIds.length} clearedSpriteSession=${resetResult.clearedSpriteSession}`,
+        );
+        writeJson(res, 200, {
+          accepted: true,
+          reset: true,
+          ...resetResult,
+        });
         return;
       }
 

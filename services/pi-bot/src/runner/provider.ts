@@ -1,4 +1,4 @@
-import type { Model } from "@earendil-works/pi-ai";
+import type { Model, ProviderStreams, StreamOptions } from "@earendil-works/pi-ai";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
 import { googleGenerativeAIApi } from "@earendil-works/pi-ai/api/google-generative-ai.lazy";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
@@ -7,12 +7,38 @@ import { createProvider, type Provider } from "@earendil-works/pi-ai/models";
 
 import type { MagpieApiKind, ResolvedGatewayConfig } from "../shared/protocol.js";
 
-const API_FACTORIES = {
+const API_FACTORIES: Readonly<Record<MagpieApiKind, () => ProviderStreams>> = {
   "anthropic-messages": anthropicMessagesApi,
   "google-generative-ai": googleGenerativeAIApi,
   "openai-completions": openAICompletionsApi,
   "openai-responses": openAIResponsesApi,
-} as const;
+};
+
+function attachSessionIdHeader<TOptions extends StreamOptions | undefined>(
+  options: TOptions,
+): TOptions {
+  const sessionId = options?.sessionId?.trim();
+  if (!sessionId || options?.cacheRetention === "none") {
+    return options;
+  }
+  return {
+    ...options,
+    headers: {
+      "x-session-id": sessionId,
+      ...options?.headers,
+    },
+  } as TOptions;
+}
+
+function withSessionIdHeader(base: ProviderStreams): ProviderStreams {
+  return {
+    ...base,
+    stream: (model, context, options) =>
+      base.stream(model, context, attachSessionIdHeader(options)),
+    streamSimple: (model, context, options) =>
+      base.streamSimple(model, context, attachSessionIdHeader(options)),
+  };
+}
 
 /**
  * Create a `pi-ai` provider wired to `magpie-gateway`.
@@ -65,7 +91,7 @@ export function createMagpieProvider(
     },
     models: [model],
     api: {
-      [config.api]: API_FACTORIES[config.api](),
+      [config.api]: withSessionIdHeader(API_FACTORIES[config.api]()),
     },
   });
 }

@@ -471,6 +471,7 @@ export function makeEnv(
     maxRuntimeSeconds: 0,
     spriteMaxRunAfterDisconnect: "24h",
     railpackRunBuild: false,
+    rtkEnabled: true,
     concurrency: 2,
     jobMaxAttempts: 3,
     jobLeaseSeconds: 900,

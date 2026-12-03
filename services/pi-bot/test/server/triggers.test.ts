@@ -4,6 +4,7 @@ import {
   DEFAULT_ASSOCIATIONS,
   extractMentionPrompt,
   isAuthorizedAuthor,
+  isResetSessionCommand,
 } from "../../src/server/triggers.js";
 
 describe("extractMentionPrompt", () => {
@@ -112,5 +113,30 @@ describe("isAuthorizedAuthor", () => {
         { authorId: 999999 },
       ),
     ).toBe(false);
+  });
+});
+
+describe("isResetSessionCommand", () => {
+  it("matches standalone reset commands with default and custom triggers", () => {
+    expect(isResetSessionCommand("/pi reset")).toBe(true);
+    expect(isResetSessionCommand("/pi RESET")).toBe(true);
+    expect(isResetSessionCommand("/pi: reset")).toBe(true);
+    expect(isResetSessionCommand("/pi reset session")).toBe(true);
+    expect(isResetSessionCommand("/pi reset!")).toBe(true);
+    expect(isResetSessionCommand("> /pi fix something\n\n/pi reset")).toBe(true);
+    expect(isResetSessionCommand("@pi-bot reset", "@pi-bot")).toBe(true);
+    expect(isResetSessionCommand("/pi reset", "pi")).toBe(true);
+    expect(isResetSessionCommand("@pi reset session", "pi")).toBe(true);
+  });
+
+  it("ignores code fences, non-standalone mentions, wrong prefixes, and normal prompts", () => {
+    expect(isResetSessionCommand("/pi reset the form state")).toBe(false);
+    expect(isResetSessionCommand("/pi reset password")).toBe(false);
+    expect(isResetSessionCommand("Please do not run /pi reset here")).toBe(false);
+    expect(isResetSessionCommand("@pi reset", "/pi")).toBe(false);
+    expect(isResetSessionCommand("```\n/pi reset\n```")).toBe(false);
+    expect(isResetSessionCommand("> /pi reset")).toBe(false);
+    expect(isResetSessionCommand("")).toBe(false);
+    expect(isResetSessionCommand(null)).toBe(false);
   });
 });

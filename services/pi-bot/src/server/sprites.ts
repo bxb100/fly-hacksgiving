@@ -20,6 +20,8 @@ const DEFAULT_CHECKPOINT_TIMEOUT_MS = 5 * 60_000;
 
 /** Bump when the Sprite Fly6PN bootstrap changes so existing base checkpoints rebuild. */
 export const FLY6PN_SETUP_VERSION = "1";
+/** Bump when the Sprite rtk installation changes so existing base checkpoints rebuild. */
+export const RTK_SETUP_VERSION = "1";
 
 const DEFAULT_RUNTIME_DEPS: Readonly<Record<string, string>> = {
   "@earendil-works/chord": "1.7.0",
@@ -682,7 +684,7 @@ async function readPiRuntimeDependencies(): Promise<Record<string, string>> {
 }
 
 /**
- * Ensure Node 24+, git, curl, tar, mise, railpack, Fly6PN and `/opt/pi-bot` runtime
+ * Ensure Node 24+, git, curl, tar, mise, railpack, rtk, Fly6PN and `/opt/pi-bot` runtime
  * dependencies are installed inside the Sprite before materializing & snapshotting.
  */
 export async function installSpriteToolkit(
@@ -736,6 +738,13 @@ export async function installSpriteToolkit(
     "  else",
     "    curl -fsSL https://railpack.com/install.sh | sudo sh",
     "  fi",
+    "fi",
+    "if ! command -v rtk >/dev/null 2>&1; then",
+    "  curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | RTK_TELEMETRY_DISABLED=1 sh",
+    "fi",
+    'RTK_BIN="$(command -v rtk 2>/dev/null || true)"',
+    'if [ -n "${RTK_BIN:-}" ] && [ "$RTK_BIN" != "/usr/local/bin/rtk" ]; then',
+    '  if [ -w /usr/local/bin ]; then ln -sf "$RTK_BIN" /usr/local/bin/rtk; else sudo ln -sf "$RTK_BIN" /usr/local/bin/rtk; fi',
     "fi",
   ].join("\n");
 

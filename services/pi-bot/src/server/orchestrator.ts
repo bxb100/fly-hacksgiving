@@ -121,6 +121,25 @@ export interface ExplicitRequestDispatchResult {
   readonly jobId?: number;
 }
 
+export interface ResetThreadSessionInput {
+  readonly owner: string;
+  readonly repo: string;
+  readonly repoFullName: string;
+  readonly issueNumber: number;
+  readonly actor: string;
+  readonly deliveryId: string;
+  readonly installationId?: number;
+  readonly reactionTarget?: GitHubReactionTarget;
+}
+
+export interface ResetThreadSessionResult {
+  readonly hadSessionFile: boolean;
+  readonly hadThreadRecord: boolean;
+  readonly cancelledJobIds: readonly number[];
+  readonly consumedMessages: number;
+  readonly clearedSpriteSession: boolean;
+}
+
 export type TaskCallbackResult =
   | {
       readonly ok: true;
@@ -146,6 +165,7 @@ export class JobOrchestrator {
   private readonly activeJobAborters = new Map<number, AbortController>();
   private readonly activeTurns = new Map<string, ActiveTurnHandle>();
   private readonly finalizingJobs = new Map<number, Promise<"done" | "failed">>();
+  private readonly resetCancelledJobs = new Set<number>();
   private debounceTimer: NodeJS.Timeout | undefined;
   private reconcileTimer: NodeJS.Timeout | undefined;
   private reconciling = false;
@@ -539,6 +559,119 @@ export class JobOrchestrator {
     };
   }
 
+  /**
+   * Reset a thread's durable session across control-plane DB, host SQLite storage,
+   * active/queued jobs, and (when safe) the repository Sprite.
+   */
+  async resetThreadSession(input: ResetThreadSessionInput): Promise<ResetThreadSessionResult> {
+    const runningBeforeReset = this.deps.db.findRunningMentionJobForIssue(
+      input.repoFullName,
+      input.issueNumber,
+    );
+    if (runningBeforeReset) {
+      const pendingFinalize = this.finalizingJobs.get(runningBeforeReset.id);
+      if (pendingFinalize) {
+        await pendingFinalize.catch(() => undefined);
+      }
+    }
+
+    const dbReset = this.deps.db.resetThreadState(
+      input.repoFullName,
+      input.issueNumber,
+      "Session reset by user",
+    );
+    const cancelledJobIds = dbReset.cancelledJobs.map((j) => j.id);
+    const cancelledRunningJobs = dbReset.cancelledJobs.filter((j) => j.status === "running");
+
+    for (const cancelledJob of cancelledRunningJobs) {
+      this.resetCancelledJobs.add(cancelledJob.id);
+      this.activeJobAborters.get(cancelledJob.id)?.abort(new Error("Session reset by user"));
+      await this.tokens.revokeForJob(cancelledJob.id).catch(() => undefined);
+    }
+
+    const hostThreadDb = this.deps.db.threadDbPath(input.owner, input.repo, input.issueNumber);
+    const hadSessionFile = await this.runtime.clearHostSession(hostThreadDb);
+
+    let clearedSpriteSession = false;
+    const hasOtherRunningIssue = this.deps.db.hasRunningJobForOtherIssue(
+      input.repoFullName,
+      input.issueNumber,
+    );
+    const hasKnownSprite =
+      this.deps.db.getRepoSprite(input.repoFullName) !== undefined ||
+      cancelledRunningJobs.length > 0;
+    if (!hasOtherRunningIssue && hasKnownSprite) {
+      try {
+        const { sprite } = await this.deps.sprites.ensureSprite(input.repoFullName);
+        for (const cancelledJob of cancelledRunningJobs) {
+          if (cancelledJob.remoteSessionId && cancelledJob.remoteSessionId !== "starting") {
+            await sprite
+              .killSession?.(cancelledJob.remoteSessionId, "SIGTERM", "5s")
+              .catch(() => undefined);
+          }
+        }
+        clearedSpriteSession = await this.runtime.clearSpriteSession(sprite, { timeoutMs: 5_000 });
+      } catch {
+        clearedSpriteSession = false;
+      }
+    }
+
+    this.logEvent("thread_session_reset", {
+      repo: input.repoFullName,
+      issue: input.issueNumber,
+      actor: input.actor,
+      deliveryId: input.deliveryId,
+      hadSessionFile,
+      hadThreadRecord: dbReset.hadThreadRecord,
+      cancelledJobIds,
+      consumedMessages: dbReset.consumedMessages,
+      clearedSpriteSession,
+    });
+
+    if (input.installationId !== undefined) {
+      const details =
+        cancelledJobIds.length > 0
+          ? `Cleared the durable session for this thread and cancelled ${cancelledJobIds.length} active/queued job(s). The next \`${this.deps.env.botTrigger}\` request will start fresh.`
+          : `Cleared the durable session for this thread. The next \`${this.deps.env.botTrigger}\` request will start fresh.`;
+      const commentBody = [
+        "### pi-bot session reset",
+        "",
+        details,
+        "",
+        `Run ID: \`${input.deliveryId}\``,
+      ].join("\n");
+      await this.deps.github
+        .createComment(
+          input.installationId,
+          input.owner,
+          input.repo,
+          input.issueNumber,
+          commentBody,
+        )
+        .catch(() => undefined);
+
+      if (input.reactionTarget) {
+        await this.deps.github
+          .addReaction(
+            input.installationId,
+            input.owner,
+            input.repo,
+            input.reactionTarget,
+            "rocket",
+          )
+          .catch(() => undefined);
+      }
+    }
+
+    return {
+      hadSessionFile,
+      hadThreadRecord: dbReset.hadThreadRecord,
+      cancelledJobIds,
+      consumedMessages: dbReset.consumedMessages,
+      clearedSpriteSession,
+    };
+  }
+
   private async runJobWorker(firstJob: JobRecord): Promise<void> {
     let current: JobRecord | undefined = firstJob;
     while (current && !this.stopped) {
@@ -698,6 +831,8 @@ export class JobOrchestrator {
     const turnKey = threadTurnKey(p.repoFullName, p.issueNumber);
     let claimedRequests: ThreadMessageRecord[] = [];
     let claimedCandidates: ThreadMessageRecord[] = [];
+    let spriteForCleanup: SpriteInstance | undefined;
+    let hostThreadDbForCleanup: string | undefined;
 
     try {
       const defaultBranch = await this.deps.github.getRepositoryDefaultBranch(
@@ -816,11 +951,13 @@ export class JobOrchestrator {
       }
 
       const { sprite, created } = await this.deps.sprites.ensureSprite(p.repoFullName);
+      spriteForCleanup = sprite;
       if (created) {
         this.deps.db.clearRepoSprite(p.repoFullName);
       }
 
       const hostThreadDb = this.deps.db.threadDbPath(p.owner, p.repo, p.issueNumber);
+      hostThreadDbForCleanup = hostThreadDb;
       if (job.attempt > 1) {
         await this.runtime.salvageSessionBeforeRestore(
           sprite,
@@ -974,6 +1111,7 @@ export class JobOrchestrator {
         gateway: gatewayConfig,
         magpieDir: "/opt/pi-bot/magpie",
         magpieMcpEnabled: true,
+        rtkEnabled: this.deps.env.rtkEnabled,
         gitIdentity,
         ...(inFlightMode === "steer" ? { steerInboxDir: steerDir } : {}),
         ...(useAsyncDispatch
@@ -1055,6 +1193,12 @@ export class JobOrchestrator {
               signal: controller.signal,
             },
           );
+          if (this.resetCancelledJobs.has(job.id)) {
+            await sprite.killSession?.(sessionId, "SIGTERM", "5s").catch(() => undefined);
+            await this.tokens.revokeForJob(job.id).catch(() => undefined);
+            this.resetCancelledJobs.delete(job.id);
+            return;
+          }
           this.deps.db.setJobRemoteSessionId(job.id, sessionId);
           this.tokens.track(job.id, initialToken.token);
           this.logEvent("job_dispatched", {
@@ -1109,6 +1253,17 @@ export class JobOrchestrator {
         if (this.activeTurns.get(turnKey) === activeTurn) {
           this.activeTurns.delete(turnKey);
         }
+        await this.deps.github
+          .revokeInstallationToken(initialToken.token)
+          .catch(() => undefined);
+      }
+
+      if (this.resetCancelledJobs.has(job.id)) {
+        this.resetCancelledJobs.delete(job.id);
+        return;
+      }
+
+      if (this.stopped) {
         await this.runtime.pullAndPersistSession(
           sprite,
           hostThreadDb,
@@ -1116,12 +1271,6 @@ export class JobOrchestrator {
           p.issueNumber,
           allowedPublishBranch ?? undefined,
         );
-        await this.deps.github
-          .revokeInstallationToken(initialToken.token)
-          .catch(() => undefined);
-      }
-
-      if (this.stopped) {
         this.deps.db.finalizeThreadMessagesForJob(job.id, "requeue");
         return;
       }
@@ -1133,6 +1282,25 @@ export class JobOrchestrator {
           response: execResult.stderr || execResult.stdout || "Runner exited without output",
           error: execResult.stderr || execResult.stdout || "Runner exited without output",
         };
+
+      if (taskResult.success) {
+        await this.runtime.pullAndPersistSession(
+          sprite,
+          hostThreadDb,
+          p.repoFullName,
+          p.issueNumber,
+          allowedPublishBranch ?? undefined,
+        );
+      } else {
+        await this.runtime.quarantineFailedSession(
+          sprite,
+          hostThreadDb,
+          p.repoFullName,
+          p.issueNumber,
+          job.id,
+          taskResult.error ?? taskResult.response ?? "Task failed",
+        );
+      }
 
       await this.completeMentionTurn({
         job,
@@ -1146,9 +1314,26 @@ export class JobOrchestrator {
         source: "sync",
       });
     } catch (error) {
+      if (this.resetCancelledJobs.has(job.id)) {
+        this.resetCancelledJobs.delete(job.id);
+        return;
+      }
       if (this.stopped) {
         this.deps.db.finalizeThreadMessagesForJob(job.id, "requeue");
         return;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      if (spriteForCleanup && hostThreadDbForCleanup) {
+        await this.runtime
+          .quarantineFailedSession(
+            spriteForCleanup,
+            hostThreadDbForCleanup,
+            p.repoFullName,
+            p.issueNumber,
+            job.id,
+            message,
+          )
+          .catch(() => undefined);
       }
       if (claimedRequests.length > 0 || claimedCandidates.length > 0) {
         this.deps.db.finalizeThreadMessagesForJob(job.id, "consumed");
@@ -1156,7 +1341,6 @@ export class JobOrchestrator {
         this.deps.db.consumeDeliveryId(p.deliveryId, job.id);
       }
 
-      const message = error instanceof Error ? error.message : String(error);
       const durationMs = Date.now() - startedAt;
       this.deps.db.failJob(job.id, message, durationMs);
       this.logEvent("job_failed", {
@@ -1395,13 +1579,6 @@ export class JobOrchestrator {
       const hostThreadDb = this.deps.db.threadDbPath(p.owner, p.repo, p.issueNumber);
 
       const { sprite } = await this.deps.sprites.ensureSprite(p.repoFullName);
-      await this.runtime.pullAndPersistSession(
-        sprite,
-        hostThreadDb,
-        p.repoFullName,
-        p.issueNumber,
-        dispatchMeta?.allowedPublishBranch ?? undefined,
-      );
 
       const outputBuf = await sprite.readFile("/var/lib/pi-bot/output.json").catch(() => null);
       const parsedOutput = this.runtime.parseMatchingOutput(outputBuf, job, {
@@ -1422,6 +1599,25 @@ export class JobOrchestrator {
         response: fallbackError,
         error: fallbackError,
       };
+
+      if (taskResult.success) {
+        await this.runtime.pullAndPersistSession(
+          sprite,
+          hostThreadDb,
+          p.repoFullName,
+          p.issueNumber,
+          dispatchMeta?.allowedPublishBranch ?? undefined,
+        );
+      } else {
+        await this.runtime.quarantineFailedSession(
+          sprite,
+          hostThreadDb,
+          p.repoFullName,
+          p.issueNumber,
+          job.id,
+          taskResult.error ?? taskResult.response ?? "Task failed",
+        );
+      }
 
       await this.tokens.revokeForJob(job.id);
 
@@ -1509,15 +1705,26 @@ export class JobOrchestrator {
   }): Promise<void> {
     const { job, p, sprite, reason, failurePrefix } = input;
     const hostThreadDb = this.deps.db.threadDbPath(p.owner, p.repo, p.issueNumber);
-    await this.runtime.salvageSessionBeforeRestore(
-      sprite,
-      hostThreadDb,
-      p.repoFullName,
-      p.issueNumber,
-    );
+    const logTail = await this.runtime.readRunnerLogTail(sprite);
+    if (job.attempt >= this.deps.db.maxAttempts) {
+      await this.runtime.quarantineFailedSession(
+        sprite,
+        hostThreadDb,
+        p.repoFullName,
+        p.issueNumber,
+        job.id,
+        `${failurePrefix}${logTail ? `: ${logTail}` : ""}`,
+      );
+    } else {
+      await this.runtime.salvageSessionBeforeRestore(
+        sprite,
+        hostThreadDb,
+        p.repoFullName,
+        p.issueNumber,
+      );
+    }
     await this.tokens.revokeForJob(job.id);
 
-    const logTail = await this.runtime.readRunnerLogTail(sprite);
     if (job.attempt >= this.deps.db.maxAttempts) {
       await this.failDispatchedJobWithComment(
         job,
@@ -1685,6 +1892,7 @@ export class JobOrchestrator {
     } finally {
       clearInterval(leaseTimer);
       this.activeJobAborters.delete(job.id);
+      this.resetCancelledJobs.delete(job.id);
     }
   }
 }
