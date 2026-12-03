@@ -68,6 +68,7 @@ describe("pi-durable agent runner with magpie-gateway", () => {
   let gatewayBaseUrl = "";
   const seenAuths: Array<string | undefined> = [];
   const seenRequests: Array<{ messages: Array<{ role: string; content?: unknown }> }> = [];
+  const seenSessionIds: Array<string | string[] | undefined> = [];
 
   beforeAll(async () => {
     gatewayServer = http.createServer(async (req, res) => {
@@ -135,6 +136,7 @@ describe("pi-durable agent runner with magpie-gateway", () => {
           messages: Array<{ role: string; content?: unknown }>;
         };
         seenRequests.push(body);
+        seenSessionIds.push(req.headers["x-session-id"]);
 
         if (body.model === "retry-fail-model") {
           sendSse(res, [
@@ -691,6 +693,7 @@ describe("pi-durable agent runner with magpie-gateway", () => {
       },
     };
 
+    const sessionIdsStart = seenSessionIds.length;
     const res1 = await executeAgentTask(
       {
         ...basePayload,
@@ -759,6 +762,15 @@ describe("pi-durable agent runner with magpie-gateway", () => {
     );
     expect(resMcp.success).toBe(true);
     expect(resMcp.response).toContain("MCP_OK:hello");
+
+    const threadSessionIds = seenSessionIds.slice(sessionIdsStart);
+    expect(threadSessionIds.length).toBeGreaterThanOrEqual(4);
+    const durableSessionId = threadSessionIds[0];
+    expect(typeof durableSessionId).toBe("string");
+    expect(String(durableSessionId).length).toBeGreaterThan(0);
+    for (const id of threadSessionIds) {
+      expect(id).toBe(durableSessionId);
+    }
 
     // Verify PRAGMA user_version incremented across runs
     const checkDb = new DatabaseSync(sessionPath, { readOnly: true });
