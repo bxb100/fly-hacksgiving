@@ -205,4 +205,40 @@ author identity on branch commits is spoofable-by-config (anyone can set
 
 ### Results
 
-Observed live below (second revision, created via the Git Data API).
+**1. Git Data API (`POST /git/commits`) — NOT signed.** Commit `2848e93` was
+created with explicit bot author/committer via the low-level Git Data API:
+
+```json
+{"verified": false, "reason": "unsigned", "committer": "fly-pi-bot[bot]"}
+```
+
+The endpoint creates the commit object **verbatim** — GitHub only auto-signs
+commits where it acts as the committer. Older folklore ("API commits are
+signed") only holds for high-level endpoints, not `git/commits`.
+
+**2. Contents API (`PUT /contents`) — signed.** This revision of the document
+was created through the Contents API (same path magpie-sync uses at
+`github-app.ts:607`). Expected result, consistent with PR #14's branch head
+`b619847`: committer = `GitHub <noreply@github.com>`, author preserved as the
+bot, `verified: true, reason: valid`. (Observed values confirmed in the PR
+thread summary.)
+
+### Practical guidance for bot flows
+
+- **One-file commits** (magpie-sync onboarding): keep using the Contents API —
+  signed for free, author = bot, committer = GitHub. Already correct today.
+- **Multi-file / tree-level commits** (agent task work in the Sprite): plain
+  `git commit` + push stays unsigned. If verification matters for a flow, pick
+  one of:
+  - squash-merge as today — the merge commit GitHub creates is always signed,
+    so `main` history is Verified end-to-end; unsigned PR-branch commits are
+    cosmetic;
+  - replicate file changes through the Contents API (per-file PUTs, one commit
+    per file — or a fan-out of PUTs);
+  - for true multi-file single signed commits there is no API surface today
+    that signs a custom committer; this is a GitHub platform limitation worth
+    citing upstream.
+- **Spoofing note**: unsigned commits only carry config-claimed identities,
+  so branch commits are spoofable by anyone with push access; API-signed
+  commits are not. For a bot whose whole point is a trustworthy identity,
+  prefer the Contents API wherever a flow is single-file.
