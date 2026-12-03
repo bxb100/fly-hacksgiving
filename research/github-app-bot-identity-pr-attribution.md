@@ -160,3 +160,49 @@ started from. The service-native flow (magpie-sync) already creates
 bot-authored PRs. Recommended follow-up: route agent-task PR creation through
 an installation-token API call (same as `github-app.ts` does), or add an
 app-identity mode to the connector publish path.
+
+## 8. Commit signing (follow-up question from the thread)
+
+"Another issue: the commits are not signed." — Confirmed. Signature status of
+the relevant commits on this repository:
+
+| Commit | Created via | `commit.verification` |
+|---|---|---|
+| `d14c684` (PR #49, git CLI) | plain `git commit` + `git push` | `verified: false, reason: unsigned` |
+| `26f8c8f` (PR #49, git CLI) | plain `git commit` + `git push` | `verified: false, reason: unsigned` |
+| `b619847` (PR #14 branch head, magpie-sync) | Contents API `PUT /contents` (`github-app.ts:607`) | `verified: true, reason: valid` (GPG, committer `GitHub`) |
+| `9e944f0` (squash merge of #14) | GitHub merge | `verified: true, reason: valid` |
+| `dfa7c53` (squash merge of #21) | GitHub merge | `verified: true, reason: valid` |
+
+### Why bot commits cannot be GPG/SSH-signed client-side
+
+GPG and SSH signing keys are registered on **user accounts**, and GitHub App
+bot accounts (`fly-pi-bot[bot]`) cannot log in, so there is no way to mint a
+user token and register a signing key for them. Committing with a key owned by
+a different account would produce a signature GitHub could not verify against
+the bot identity — worse than no signature.
+
+### How GitHub solves it
+
+Commits created **through GitHub APIs** are automatically signed by GitHub
+with its own GPG key (author/committer preserved from the API payload, and the
+commit shows a **Verified** badge). Two API surfaces do this:
+
+- **Contents API** — `PUT /repos/{owner}/{repo}/contents/{path}` (one file per
+  commit). This is what magpie-sync already uses, hence PR #14's signed branch
+  head.
+- **Git Data API** — `POST /git/blobs` → `POST /git/trees` (with `base_tree`) →
+  `POST /git/commits` (explicit author/committer) → `PATCH
+  /git/refs/heads/{branch}`. Multi-file, full control over the tree; this is
+  how the revision of this very document was created (see results below).
+
+Merges are a third case: commits created by GitHub itself (squash/merge/rebase
+via web or merge API) are always signed, so **`main` history ends up Verified
+regardless of whether branch commits were signed**. Unsigned branch commits
+only affect per-commit badges in PR review diffs — but they also mean the
+author identity on branch commits is spoofable-by-config (anyone can set
+`user.name`/`user.email`), which is exactly the property API signing removes.
+
+### Results
+
+Observed live below (second revision, created via the Git Data API).
