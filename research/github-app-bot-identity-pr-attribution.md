@@ -59,21 +59,49 @@ Key properties observed in the code:
 So the mechanism already worked end-to-end for #14; #21 was ambiguous only
 because that PR's branch commits carried a human identity.
 
-## 4. Live verification (this PR)
+## 4. Live verification (PR #49 + contrast PR #50)
 
-Method — this PR is itself the experiment:
+Method — PR #49 is itself the experiment, PR #50 is an A/B contrast:
 
 1. **Commit authorship**: the research doc was committed on `pi-bot/issue-22`
    inside the Sprite using the repo-local bot identity, including a
    `Co-authored-by: Lemon <20685961+bxb100@users.noreply.github.com>` trailer to
    test the open question about preserving human credit on bot commits.
-2. **PR authorship**: PR opened with the App installation token.
+2. **PR authorship**: PR #49 was opened through the Sprites Connector publish
+   path (`github_publish_changes`); contrast PR #50 (branch
+   `pi-bot/issue-22-bot-authored-pr`, base `pi-bot/issue-22`) was opened with the
+   installation token directly (`gh pr create`).
 3. **CI**: `ci.yml` triggers on `push: [main]` + `pull_request`; expect exactly
    one `pull_request` run per push, no `push` run (branch not main).
 4. **Token shape**: `ghs_`-prefixed App installation token, installation-level
    rate limit (5000/h), repo-scoped via `/installation/repositories`.
 
-Detailed results are appended in the second commit of this PR.
+### Results
+
+| Check | Expected | Observed | Verdict |
+|---|---|---|---|
+| Commit `d14c684` git author/committer | bot identity | `fly-pi-bot[bot] <362791501+fly-pi-bot[bot]@users.noreply.github.com>` (both) | ✅ |
+| GitHub account of commit `d14c684` | app bot | `fly-pi-bot[bot]`, `type: Bot` | ✅ |
+| PR #49 author | app bot | **`bxb100` (User)** | ⚠️ see finding below |
+| PR #50 author (installation-token path) | app bot | `fly-pi-bot[bot]`, `type: Bot` | ✅ |
+| CI on first push | 1 `pull_request` run, 0 `push` runs | run `47003005366`, `event: pull_request`, queued; no `push` runs | ✅ |
+
+### Key finding: PR authorship follows the creating credential
+
+Both branches carry identical bot-authored commits, yet:
+
+- PR #49 (Sprites Connector publish path) → author `bxb100` (User)
+- PR #50 (`gh pr create` with the installation token) → author `fly-pi-bot[bot]` (Bot)
+
+So **PR authorship is decided by the token used for `POST /repos/.../pulls`,
+independently of git commit authorship.** Within this repo's own service code
+this is already correct: `github-app.ts` creates PRs via
+`request(installationId, POST /pulls)` (line ~659), which is why magpie-sync PR
+#14 is bot-authored. The Sprites Connector publish path used by agent tasks
+(this very PR) is bound to a user token and yields user-authored PRs — if bot
+PR authorship matters for audit purposes, agent publish flows should create the
+PR with the installation token instead (or the connector should expose an
+app-identity option).
 
 ## 5. Answers to the issue's exploration items
 
@@ -87,7 +115,10 @@ Detailed results are appended in the second commit of this PR.
    bot-authored branches merge as bot-authored commits (`9e944f0`).
 4. **CI implications** — App-token pushes **do** trigger `push`/`pull_request`
    workflows. With `push` filtered to `main`, a bot PR produces exactly one
-   `pull_request` run per push — no duplicates (verified live, see results).
+   `pull_request` run per push — no duplicates (verified live on PR #49, twice,
+   first and second push). Note the direction of the popular concern is
+   inverted: PRs created with the repo-default `GITHUB_TOKEN` *suppress*
+   workflows, while App installation tokens trigger them normally.
 5. **Permissions & security** — installation tokens are short-lived (~1 h) and
    least-privilege via App installation permissions; no long-lived user PAT is
    ever stored on the Sprite. Rate limit is 5000 req/h per installation. Branch
@@ -119,3 +150,13 @@ message. Two distinct cases:
   in contributors/graphs while merges stay attributed to the app.
 - For #21-style flows where a human opens the PR themselves, the merge
   attribution will stay human — that is correct behavior, not a bug.
+
+### Additional finding: agent publish path creates user-authored PRs
+
+The practice surfaced a real gap: PR #49 (this PR, created through the Sprites
+Connector used by `/pi` agent tasks) is authored by `bxb100`, so a future
+squash merge would inherit the user attribution — exactly the ambiguity #22
+started from. The service-native flow (magpie-sync) already creates
+bot-authored PRs. Recommended follow-up: route agent-task PR creation through
+an installation-token API call (same as `github-app.ts` does), or add an
+app-identity mode to the connector publish path.
