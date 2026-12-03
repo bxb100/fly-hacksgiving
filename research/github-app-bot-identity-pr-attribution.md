@@ -98,10 +98,10 @@ independently of git commit authorship.** Within this repo's own service code
 this is already correct: `github-app.ts` creates PRs via
 `request(installationId, POST /pulls)` (line ~659), which is why magpie-sync PR
 #14 is bot-authored. The Sprites Connector publish path used by agent tasks
-(this very PR) is bound to a user token and yields user-authored PRs — if bot
-PR authorship matters for audit purposes, agent publish flows should create the
-PR with the installation token instead (or the connector should expose an
-app-identity option).
+(this very PR) is bound to a user token and yields user-authored PRs —
+resolved by PR #57, which routes agent-task PR creation through the task's
+installation token (`runner/pull-request.ts`), so PR authorship now follows
+commit authorship (`fly-pi-bot[bot]`).
 
 ## 5. Answers to the issue's exploration items
 
@@ -151,15 +151,16 @@ message. Two distinct cases:
 - For #21-style flows where a human opens the PR themselves, the merge
   attribution will stay human — that is correct behavior, not a bug.
 
-### Additional finding: agent publish path creates user-authored PRs
+### Additional finding: agent publish path created user-authored PRs — fixed in PR #57
 
 The practice surfaced a real gap: PR #49 (this PR, created through the Sprites
 Connector used by `/pi` agent tasks) is authored by `bxb100`, so a future
 squash merge would inherit the user attribution — exactly the ambiguity #22
 started from. The service-native flow (magpie-sync) already creates
-bot-authored PRs. Recommended follow-up: route agent-task PR creation through
-an installation-token API call (same as `github-app.ts` does), or add an
-app-identity mode to the connector publish path.
+bot-authored PRs. **Resolved in PR #57**: `runner/agent.ts` now creates
+agent-task PRs through `runner/pull-request.ts` (`ensurePullRequestViaApi`)
+using the task installation token (wrapped in `withGithubAuthRetry`), with the
+connector path kept as fallback.
 
 ## 8. Commit signing (follow-up question from the thread)
 
