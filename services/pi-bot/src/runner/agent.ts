@@ -37,10 +37,12 @@ import {
   buildGitBashEnv,
   commitAndPushChanges,
   currentGitBranch,
+  defaultGitRemoteUrl,
   resolvePublishTarget,
   syncRepoToTarget,
 } from "./git-workspace.js";
 import { GitHubConnectorClient } from "./github-connector.js";
+import { apiBaseForRemote, ensurePullRequestViaApi } from "./pull-request.js";
 import { createMagpieProvider } from "./provider.js";
 
 const SUMMARY_PROMPT = `Your last turn ended without a text reply, and a reply is required: it is posted to the GitHub issue or pull request. Write a concise markdown reply summarizing:
@@ -756,14 +758,30 @@ export async function executeAgentTask(
     let prNumber: number | undefined;
     let prUrl: string | undefined;
     if (params.createPr && pushed.branchName !== payload.defaultBranch) {
-      const pr = await connector.ensurePullRequest({
+      const prOptions = {
         owner: payload.owner,
         repo: payload.repo,
         head: pushed.branchName,
         base: target.baseBranch,
         title: params.prTitle ?? params.commitMessage.split("\n")[0] ?? "pi-bot changes",
         body: params.prBody ?? "Automated changes proposed by pi-bot.",
-      });
+      };
+      // Prefer the task's installation token so GitHub attributes the PR to the
+      // App identity instead of the connector's user-bound credential (#22).
+      // The tokenless connector path stays as the fallback when no token is
+      // available (e.g. token refresh in flight).
+      const pr = await tokenManager.withGithubAuthRetry((token) =>
+        token
+          ? ensurePullRequestViaApi({
+              ...prOptions,
+              apiBase: apiBaseForRemote(
+                payload.remoteUrl ?? defaultGitRemoteUrl(payload.owner, payload.repo),
+              ),
+              token,
+              ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+            })
+          : connector.ensurePullRequest(prOptions),
+      );
       prNumber = pr.number;
       prUrl = pr.url;
     }
