@@ -11,7 +11,9 @@ import {
   createRegistry,
   defineExtension,
   defineTool,
+  GenerationTask,
   Harness,
+  hook,
   LiveDoc,
   section,
   type Submission,
@@ -56,6 +58,94 @@ const MODEL_ERROR_ABORT_ATTEMPTS = 3;
 const MODEL_ERROR_POLL_INTERVAL_MS = 1_000;
 const DEFAULT_TOKEN_REFRESH_MARGIN_MS = 10 * 60_000;
 const DEFAULT_TOKEN_TTL_MS = 55 * 60_000;
+
+export const DEFAULT_MAX_TOOL_CALLS_PER_MESSAGE = 64;
+export const DEFAULT_MAX_DUPLICATE_TOOL_CALLS_PER_MESSAGE = 8;
+export const DEFAULT_MAX_CONSECUTIVE_IDENTICAL_TOOL_TURNS = 8;
+
+export interface RunawayToolCallLimits {
+  readonly maxToolCallsPerMessage?: number;
+  readonly maxDuplicateToolCallsPerMessage?: number;
+  readonly maxConsecutiveIdenticalToolTurns?: number;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+
+function toolCallSignature(
+  block: Record<string, unknown>,
+): { readonly name: string; readonly key: string } | null {
+  if (block.type !== "toolCall" || typeof block.name !== "string") {
+    return null;
+  }
+  const args =
+    block.arguments && typeof block.arguments === "object" && !Array.isArray(block.arguments)
+      ? block.arguments
+      : {};
+  return {
+    name: block.name,
+    key: `${block.name}:${canonicalJson(args)}`,
+  };
+}
+
+/**
+ * Inspect assistant content blocks for runaway tool-call emission: either too many
+ * tool calls in one message or too many identical `(name, arguments)` calls.
+ */
+export function detectRunawayToolCalls(
+  content: unknown,
+  options?: {
+    readonly isPartial?: boolean;
+    readonly limits?: RunawayToolCallLimits;
+  },
+): string | null {
+  if (!Array.isArray(content)) return null;
+
+  const toolCalls: Array<{ readonly name: string; readonly key: string }> = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    const sig = toolCallSignature(block as Record<string, unknown>);
+    if (sig) {
+      toolCalls.push(sig);
+    }
+  }
+
+  const maxToolCalls = Math.max(
+    1,
+    options?.limits?.maxToolCallsPerMessage ?? DEFAULT_MAX_TOOL_CALLS_PER_MESSAGE,
+  );
+  if (toolCalls.length > maxToolCalls) {
+    return `Runaway tool call loop detected: assistant emitted ${toolCalls.length} tool calls in a single response (limit ${maxToolCalls}).`;
+  }
+
+  const maxDuplicates = Math.max(
+    2,
+    options?.limits?.maxDuplicateToolCallsPerMessage ??
+      DEFAULT_MAX_DUPLICATE_TOOL_CALLS_PER_MESSAGE,
+  );
+  // While streaming, the last toolCall block may still have partial `{}` arguments.
+  const completedCalls = options?.isPartial ? toolCalls.slice(0, -1) : toolCalls;
+  const counts = new Map<string, number>();
+  for (const call of completedCalls) {
+    const next = (counts.get(call.key) ?? 0) + 1;
+    counts.set(call.key, next);
+    if (next >= maxDuplicates) {
+      return `Runaway tool call loop detected: identical tool call "${call.name}" repeated ${next} times in a single response (threshold ${maxDuplicates}).`;
+    }
+  }
+
+  return null;
+}
 
 export interface GithubTokenRefreshResult {
   readonly token: string;
@@ -239,6 +329,7 @@ interface WatchdogConfig {
   readonly runStartedAtMs: number;
   readonly pollIntervalMs: number;
   readonly onProgress?: (progressAtIso: string) => void;
+  readonly runawayToolCallLimits?: RunawayToolCallLimits;
 }
 
 function contentProgressLength(content: unknown): number {
@@ -400,6 +491,7 @@ async function readLiveProgress(
   harnessRoot: Awaited<ReturnType<Harness["root"]>>,
   submission: Submission,
   context: typeof BACKGROUND_CONTEXT,
+  runawayToolCallLimits?: RunawayToolCallLimits,
 ): Promise<{ readonly failure: string | null; readonly fingerprint: string }> {
   return await harnessRoot.commit(async (tx) => {
     const live = await tx.doc(LiveDoc, harnessRoot.id);
@@ -415,6 +507,14 @@ async function readLiveProgress(
         generation.attempt >= MODEL_ERROR_ABORT_ATTEMPTS
       ) {
         failure = `Model request failed after ${generation.attempt} attempts: ${generation.retry.error}`;
+      } else {
+        const runaway = detectRunawayToolCalls(generation?.message?.content, {
+          isPartial: true,
+          ...(runawayToolCallLimits ? { limits: runawayToolCallLimits } : {}),
+        });
+        if (runaway) {
+          failure = runaway;
+        }
       }
     }
 
@@ -465,7 +565,12 @@ async function awaitSubmissionOutcome(
     const tick = async (): Promise<void> => {
       if (stopped) return;
       try {
-        const snapshot = await readLiveProgress(harnessRoot, submission, context);
+        const snapshot = await readLiveProgress(
+          harnessRoot,
+          submission,
+          context,
+          watchdog.runawayToolCallLimits,
+        );
         if (stopped) return;
         if (snapshot.failure) {
           finish({ kind: "model_error", error: snapshot.failure });
@@ -609,6 +714,7 @@ export async function executeAgentTask(
     readonly onProgress?: (progressAtIso: string) => void;
     readonly tokenRefreshMarginMs?: number;
     readonly progressPollIntervalMs?: number;
+    readonly runawayToolCallLimits?: RunawayToolCallLimits;
     readonly railpackOutDir?: string;
     readonly fetchImpl?: typeof fetch;
   },
@@ -978,9 +1084,58 @@ export async function executeAgentTask(
     },
   });
 
+  let consecutiveIdenticalTurnKey: string | null = null;
+  let consecutiveIdenticalTurnCount = 0;
+  const maxConsecutiveIdenticalTurns = Math.max(
+    2,
+    options.runawayToolCallLimits?.maxConsecutiveIdenticalToolTurns ??
+      DEFAULT_MAX_CONSECUTIVE_IDENTICAL_TOOL_TURNS,
+  );
+
   const builtinExtension = defineExtension({
     name: "pi-bot",
     tools: [githubApiTool, publishTool, requestPermissionsTool, ...mcpTools],
+    hooks: [
+      hook(GenerationTask, {
+        afterResponse(message) {
+          if (message.stopReason === "error" || message.stopReason === "aborted") {
+            return;
+          }
+          let runawayReason = detectRunawayToolCalls(message.content, {
+            isPartial: false,
+            ...(options.runawayToolCallLimits
+              ? { limits: options.runawayToolCallLimits }
+              : {}),
+          });
+          if (!runawayReason) {
+            const sigs: Array<{ readonly name: string; readonly key: string }> = [];
+            for (const block of message.content) {
+              const sig = toolCallSignature(block as unknown as Record<string, unknown>);
+              if (sig) sigs.push(sig);
+            }
+            if (sigs.length > 0 && sigs.every((s) => s.key === sigs[0]!.key)) {
+              if (sigs[0]!.key === consecutiveIdenticalTurnKey) {
+                consecutiveIdenticalTurnCount += 1;
+              } else {
+                consecutiveIdenticalTurnKey = sigs[0]!.key;
+                consecutiveIdenticalTurnCount = 1;
+              }
+              if (consecutiveIdenticalTurnCount >= maxConsecutiveIdenticalTurns) {
+                runawayReason = `Runaway tool call loop detected: identical tool call "${sigs[0]!.name}" repeated across ${consecutiveIdenticalTurnCount} consecutive turns (threshold ${maxConsecutiveIdenticalTurns}).`;
+              }
+            } else {
+              consecutiveIdenticalTurnKey = null;
+              consecutiveIdenticalTurnCount = 0;
+            }
+          }
+          if (runawayReason) {
+            message.content = [];
+            message.stopReason = "error";
+            message.errorMessage = runawayReason;
+          }
+        },
+      }),
+    ],
     sections: [
       section("preamble", () =>
         [
@@ -1122,6 +1277,9 @@ export async function executeAgentTask(
         options.progressPollIntervalMs ??
         Math.min(MODEL_ERROR_POLL_INTERVAL_MS, Math.max(50, Math.floor(idleTimeoutMs / 4))),
       ...(options.onProgress ? { onProgress: options.onProgress } : {}),
+      ...(options.runawayToolCallLimits
+        ? { runawayToolCallLimits: options.runawayToolCallLimits }
+        : {}),
     };
     const admittedSteers: Array<{ deliveryId: string; submission: Submission }> = [];
     const steeredDeliveryIds: string[] = [];

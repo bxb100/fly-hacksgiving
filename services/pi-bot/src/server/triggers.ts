@@ -27,6 +27,46 @@ function stripNonTriggerMarkdown(body: string): string {
     .join("\n");
 }
 
+function resolveTriggerPattern(trigger: string): {
+  readonly prefixPattern: string;
+  readonly escapedName: string;
+} | null {
+  const trimmedTrigger = trigger.trim();
+  if (!trimmedTrigger) return null;
+
+  const explicitPrefix =
+    trimmedTrigger[0] === "/" || trimmedTrigger[0] === "@" ? trimmedTrigger[0] : null;
+  const bareName = explicitPrefix ? trimmedTrigger.slice(1) : trimmedTrigger;
+  if (!bareName) return null;
+
+  return {
+    prefixPattern: explicitPrefix ? escapeRegex(explicitPrefix) : "[@/]",
+    escapedName: escapeRegex(bareName),
+  };
+}
+
+/**
+ * Check whether a message is a standalone `<trigger> reset` (or `<trigger> reset session`)
+ * control command. Non-standalone prompts such as `/pi reset the form state` return `false`.
+ */
+export function isResetSessionCommand(
+  body: string | null | undefined,
+  trigger = "/pi",
+): boolean {
+  if (!body) return false;
+  const resolved = resolveTriggerPattern(trigger);
+  if (!resolved) return false;
+
+  const cleaned = stripNonTriggerMarkdown(body).trim();
+  if (!cleaned) return false;
+
+  const pattern = new RegExp(
+    `^${resolved.prefixPattern}${resolved.escapedName}[\\s:,]+reset(?:\\s+session)?[.!?\\s]*$`,
+    "i",
+  );
+  return pattern.test(cleaned);
+}
+
 /**
  * Extract an actionable prompt from a GitHub issue, PR description, or comment.
  * Defaults to `/pi`. When `trigger` starts with `/` or `@`, only that exact
@@ -38,18 +78,12 @@ export function extractMentionPrompt(
   trigger = "/pi",
 ): string | null {
   if (!body) return null;
-  const trimmedTrigger = trigger.trim();
-  if (!trimmedTrigger) return null;
+  const resolved = resolveTriggerPattern(trigger);
+  if (!resolved) return null;
 
-  const explicitPrefix =
-    trimmedTrigger[0] === "/" || trimmedTrigger[0] === "@" ? trimmedTrigger[0] : null;
-  const bareName = explicitPrefix ? trimmedTrigger.slice(1) : trimmedTrigger;
-  if (!bareName) return null;
-
-  const prefixPattern = explicitPrefix ? escapeRegex(explicitPrefix) : "[@/]";
   const cleaned = stripNonTriggerMarkdown(body);
   const pattern = new RegExp(
-    `(?:^|[\\s(])(${prefixPattern}${escapeRegex(bareName)})(?=$|[\\s:,;.!?\\)\\]])([\\s\\S]*)`,
+    `(?:^|[\\s(])(${resolved.prefixPattern}${resolved.escapedName})(?=$|[\\s:,;.!?\\)\\]])([\\s\\S]*)`,
     "i",
   );
   const match = pattern.exec(cleaned);
@@ -65,7 +99,7 @@ export function extractMentionPrompt(
   const withoutTrigger = cleaned
     .replace(
       new RegExp(
-        `(^|[\\s(])${prefixPattern}${escapeRegex(bareName)}(?=$|[\\s:,;.!?\\)\\]])`,
+        `(^|[\\s(])${resolved.prefixPattern}${resolved.escapedName}(?=$|[\\s:,;.!?\\)\\]])`,
         "gi",
       ),
       "$1",

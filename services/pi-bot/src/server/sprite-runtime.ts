@@ -441,6 +441,36 @@ export class SpriteRuntime {
     }
   }
 
+  /**
+   * Remove the control-plane durable thread SQLite database and any WAL/SHM sidecars.
+   */
+  async clearHostSession(hostThreadDb: string): Promise<boolean> {
+    const existed = await fs
+      .access(hostThreadDb)
+      .then(() => true)
+      .catch(() => false);
+    await fs.rm(hostThreadDb, { force: true }).catch(() => undefined);
+    await removeSqliteSidecars(hostThreadDb);
+    return existed;
+  }
+
+  /**
+   * Best-effort cleanup of per-turn runtime and session files inside the Sprite.
+   */
+  async clearSpriteSession(
+    sprite: SpriteInstance,
+    options?: { readonly timeoutMs?: number },
+  ): Promise<boolean> {
+    try {
+      await sprite.exec(STALE_RUNTIME_FILES_CMD, {
+        timeoutMs: options?.timeoutMs ?? 5_000,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async readHostSessionForPush(
     hostThreadDb: string,
     repoFullName: string,

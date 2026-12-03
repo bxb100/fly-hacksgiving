@@ -15,7 +15,11 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 
-import { executeAgentTask, GithubTokenManager } from "../../src/runner/agent.js";
+import {
+  detectRunawayToolCalls,
+  executeAgentTask,
+  GithubTokenManager,
+} from "../../src/runner/agent.js";
 import { requestGithubTokenRefresh, runTaskCommand } from "../../src/runner/cli.js";
 import { cloneBaseRepo } from "../../src/runner/git-workspace.js";
 import { createMagpieProvider } from "../../src/runner/provider.js";
@@ -135,6 +139,145 @@ describe("pi-durable agent runner with magpie-gateway", () => {
           messages: Array<{ role: string; content?: unknown }>;
         };
         seenRequests.push(body);
+
+        if (body.model === "runaway-single-batch-model") {
+          const toolCalls = Array.from({ length: 10 }, (_, idx) => ({
+            index: idx,
+            id: `call_dup_${idx}`,
+            type: "function",
+            function: {
+              name: "bash",
+              arguments: JSON.stringify({ command: "sed -n '84,84p' README.md" }),
+            },
+          }));
+          sendSse(res, [
+            {
+              id: "chatcmpl-runaway-batch",
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: body.model,
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: "assistant", tool_calls: toolCalls },
+                  finish_reason: null,
+                },
+              ],
+            },
+            {
+              id: "chatcmpl-runaway-batch",
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: body.model,
+              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+              usage: { prompt_tokens: 10, completion_tokens: 100, total_tokens: 110 },
+            },
+          ]);
+          return;
+        }
+
+        if (body.model === "runaway-slow-stream-model") {
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          });
+          let idx = 0;
+          let closed = false;
+          res.on("close", () => {
+            closed = true;
+          });
+          const emitNext = () => {
+            if (closed || res.writableEnded) return;
+            if (idx >= 25) {
+              res.write(
+                `data: ${JSON.stringify({
+                  id: "chatcmpl-runaway-slow",
+                  object: "chat.completion.chunk",
+                  created: 1700000000,
+                  model: body.model,
+                  choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+                  usage: { prompt_tokens: 10, completion_tokens: 200, total_tokens: 210 },
+                })}\n\n`,
+              );
+              res.write("data: [DONE]\n\n");
+              res.end();
+              return;
+            }
+            const chunk = {
+              id: "chatcmpl-runaway-slow",
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: body.model,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    ...(idx === 0 ? { role: "assistant" } : {}),
+                    tool_calls: [
+                      {
+                        index: idx,
+                        id: `call_slow_dup_${idx}`,
+                        type: "function",
+                        function: {
+                          name: "bash",
+                          arguments: JSON.stringify({ command: "sed -n '84,84p' README.md" }),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            };
+            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            idx += 1;
+            setTimeout(emitNext, 25);
+          };
+          emitNext();
+          return;
+        }
+
+        if (body.model === "runaway-consecutive-turns-model") {
+          const turnIdx = body.messages.filter((m) => m.role === "tool").length;
+          sendSse(res, [
+            {
+              id: `chatcmpl-consec-${turnIdx}`,
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: body.model,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: `call_consec_${turnIdx}`,
+                        type: "function",
+                        function: {
+                          name: "bash",
+                          arguments: JSON.stringify({ command: "pwd" }),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            },
+            {
+              id: `chatcmpl-consec-${turnIdx}`,
+              object: "chat.completion.chunk",
+              created: 1700000000,
+              model: body.model,
+              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+              usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+            },
+          ]);
+          return;
+        }
 
         if (body.model === "retry-fail-model") {
           sendSse(res, [
@@ -1559,6 +1702,205 @@ describe("pi-durable agent runner with magpie-gateway", () => {
         .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)));
       expect(modelToolMsgs[1]).toContain('"approved": true');
       expect(modelToolMsgs[1]).not.toContain("ghs_escalated_secret_123");
+    } finally {
+      await fs.rm(fixture.tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("detectRunawayToolCalls flags duplicate calls with key-order normalization and total caps", () => {
+    expect(
+      detectRunawayToolCalls(
+        [
+          { type: "toolCall", name: "bash", arguments: { command: "ls", timeout: 10 } },
+          { type: "toolCall", name: "bash", arguments: { timeout: 10, command: "ls" } },
+          { type: "toolCall", name: "bash", arguments: { command: "ls", timeout: 10 } },
+        ],
+        { limits: { maxDuplicateToolCallsPerMessage: 3 } },
+      ),
+    ).toContain('identical tool call "bash" repeated 3 times');
+
+    // In partial mode, the trailing in-flight toolCall is excluded so partial {} args do not trip prematurely.
+    expect(
+      detectRunawayToolCalls(
+        [
+          { type: "toolCall", name: "bash", arguments: {} },
+          { type: "toolCall", name: "bash", arguments: {} },
+        ],
+        { isPartial: true, limits: { maxDuplicateToolCallsPerMessage: 2 } },
+      ),
+    ).toBeNull();
+
+    expect(
+      detectRunawayToolCalls(
+        [
+          { type: "toolCall", name: "bash", arguments: { command: "a" } },
+          { type: "toolCall", name: "bash", arguments: { command: "b" } },
+          { type: "toolCall", name: "bash", arguments: { command: "c" } },
+        ],
+        { limits: { maxToolCallsPerMessage: 2 } },
+      ),
+    ).toContain("emitted 3 tool calls");
+  });
+
+  it("aborts single-message repeated tool calls via afterResponse before executing or persisting them", async () => {
+    const fixture = await createRepoFixture("pi-bot-runaway-batch-");
+    const requestsBefore = seenRequests.length;
+    try {
+      const result = await executeAgentTask(
+        {
+          outputPath: path.join(fixture.tmpDir, "out.json"),
+          sessionPath: fixture.sessionPath,
+          repoDir: fixture.repoDir,
+          gatewayBaseUrl: "http://127.0.0.1:0",
+          remoteUrl: fixture.remoteRepo,
+          owner: "acme",
+          repo: "app",
+          baseSha: fixture.headSha,
+          targetSha: fixture.headSha,
+          targetBranch: "main",
+          defaultBranch: "main",
+          allowedPublishBranch: "pi-bot/issue-1",
+          deliveryId: "del-runaway-batch",
+          issueNumber: 1,
+          isPullRequest: false,
+          isForkPr: false,
+          requestId: "req-runaway-batch",
+          prompt: "Inspect line 84",
+          timeoutSeconds: 30,
+          idleTimeoutSeconds: 30,
+          maxRuntimeSeconds: 0,
+          autoPublish: "none",
+          gateway: {
+            baseUrl: gatewayBaseUrl,
+            api: "openai-completions",
+            providerId: "magpie-gateway",
+            modelId: "runaway-single-batch-model",
+          },
+          magpieDir: path.join(fixture.tmpDir, "missing-magpie"),
+          magpieMcpEnabled: false,
+        },
+        {
+          magpieGatewayKey: "sk-magpie-key-test",
+          railpackOutDir: fixture.railpackOutDir,
+        },
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/Runaway tool call loop detected: identical tool call "bash" repeated 8 times/);
+      expect(seenRequests.length - requestsBefore).toBe(1);
+
+      const db = new DatabaseSync(fixture.sessionPath, { readOnly: true });
+      try {
+        const rows = db.prepare("SELECT record FROM entries").all() as Array<{ record: string }>;
+        expect(rows.some((r) => r.record.includes("call_dup_"))).toBe(false);
+      } finally {
+        db.close();
+      }
+    } finally {
+      await fs.rm(fixture.tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts slow-streaming repeated tool calls mid-stream via readLiveProgress", async () => {
+    const fixture = await createRepoFixture("pi-bot-runaway-stream-");
+    try {
+      const started = Date.now();
+      const result = await executeAgentTask(
+        {
+          outputPath: path.join(fixture.tmpDir, "out.json"),
+          sessionPath: fixture.sessionPath,
+          repoDir: fixture.repoDir,
+          gatewayBaseUrl: "http://127.0.0.1:0",
+          remoteUrl: fixture.remoteRepo,
+          owner: "acme",
+          repo: "app",
+          baseSha: fixture.headSha,
+          targetSha: fixture.headSha,
+          targetBranch: "main",
+          defaultBranch: "main",
+          allowedPublishBranch: "pi-bot/issue-1",
+          deliveryId: "del-runaway-stream",
+          issueNumber: 1,
+          isPullRequest: false,
+          isForkPr: false,
+          requestId: "req-runaway-stream",
+          prompt: "Stream test",
+          timeoutSeconds: 30,
+          idleTimeoutSeconds: 30,
+          maxRuntimeSeconds: 0,
+          autoPublish: "none",
+          gateway: {
+            baseUrl: gatewayBaseUrl,
+            api: "openai-completions",
+            providerId: "magpie-gateway",
+            modelId: "runaway-slow-stream-model",
+          },
+          magpieDir: path.join(fixture.tmpDir, "missing-magpie"),
+          magpieMcpEnabled: false,
+        },
+        {
+          magpieGatewayKey: "sk-magpie-key-test",
+          progressPollIntervalMs: 40,
+          runawayToolCallLimits: { maxDuplicateToolCallsPerMessage: 4 },
+          railpackOutDir: fixture.railpackOutDir,
+        },
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/Runaway tool call loop detected: identical tool call "bash" repeated 4 times/);
+      expect(Date.now() - started).toBeLessThan(1_000);
+    } finally {
+      await fs.rm(fixture.tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts identical tool calls repeated across consecutive turns", async () => {
+    const fixture = await createRepoFixture("pi-bot-runaway-consec-");
+    const requestsBefore = seenRequests.length;
+    try {
+      const result = await executeAgentTask(
+        {
+          outputPath: path.join(fixture.tmpDir, "out.json"),
+          sessionPath: fixture.sessionPath,
+          repoDir: fixture.repoDir,
+          gatewayBaseUrl: "http://127.0.0.1:0",
+          remoteUrl: fixture.remoteRepo,
+          owner: "acme",
+          repo: "app",
+          baseSha: fixture.headSha,
+          targetSha: fixture.headSha,
+          targetBranch: "main",
+          defaultBranch: "main",
+          allowedPublishBranch: "pi-bot/issue-1",
+          deliveryId: "del-runaway-consec",
+          issueNumber: 1,
+          isPullRequest: false,
+          isForkPr: false,
+          requestId: "req-runaway-consec",
+          prompt: "Loop across turns",
+          timeoutSeconds: 30,
+          idleTimeoutSeconds: 30,
+          maxRuntimeSeconds: 0,
+          autoPublish: "none",
+          gateway: {
+            baseUrl: gatewayBaseUrl,
+            api: "openai-completions",
+            providerId: "magpie-gateway",
+            modelId: "runaway-consecutive-turns-model",
+          },
+          magpieDir: path.join(fixture.tmpDir, "missing-magpie"),
+          magpieMcpEnabled: false,
+        },
+        {
+          magpieGatewayKey: "sk-magpie-key-test",
+          runawayToolCallLimits: { maxConsecutiveIdenticalToolTurns: 3 },
+          railpackOutDir: fixture.railpackOutDir,
+        },
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/identical tool call "bash" repeated across 3 consecutive turns/);
+      expect(seenRequests.length - requestsBefore).toBe(3);
     } finally {
       await fs.rm(fixture.tmpDir, { recursive: true, force: true });
     }
