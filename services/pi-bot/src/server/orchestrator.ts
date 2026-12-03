@@ -831,6 +831,8 @@ export class JobOrchestrator {
     const turnKey = threadTurnKey(p.repoFullName, p.issueNumber);
     let claimedRequests: ThreadMessageRecord[] = [];
     let claimedCandidates: ThreadMessageRecord[] = [];
+    let spriteForCleanup: SpriteInstance | undefined;
+    let hostThreadDbForCleanup: string | undefined;
 
     try {
       const defaultBranch = await this.deps.github.getRepositoryDefaultBranch(
@@ -949,11 +951,13 @@ export class JobOrchestrator {
       }
 
       const { sprite, created } = await this.deps.sprites.ensureSprite(p.repoFullName);
+      spriteForCleanup = sprite;
       if (created) {
         this.deps.db.clearRepoSprite(p.repoFullName);
       }
 
       const hostThreadDb = this.deps.db.threadDbPath(p.owner, p.repo, p.issueNumber);
+      hostThreadDbForCleanup = hostThreadDb;
       if (job.attempt > 1) {
         await this.runtime.salvageSessionBeforeRestore(
           sprite,
@@ -1248,15 +1252,6 @@ export class JobOrchestrator {
         if (this.activeTurns.get(turnKey) === activeTurn) {
           this.activeTurns.delete(turnKey);
         }
-        if (!this.resetCancelledJobs.has(job.id)) {
-          await this.runtime.pullAndPersistSession(
-            sprite,
-            hostThreadDb,
-            p.repoFullName,
-            p.issueNumber,
-            allowedPublishBranch ?? undefined,
-          );
-        }
         await this.deps.github
           .revokeInstallationToken(initialToken.token)
           .catch(() => undefined);
@@ -1268,6 +1263,13 @@ export class JobOrchestrator {
       }
 
       if (this.stopped) {
+        await this.runtime.pullAndPersistSession(
+          sprite,
+          hostThreadDb,
+          p.repoFullName,
+          p.issueNumber,
+          allowedPublishBranch ?? undefined,
+        );
         this.deps.db.finalizeThreadMessagesForJob(job.id, "requeue");
         return;
       }
@@ -1279,6 +1281,25 @@ export class JobOrchestrator {
           response: execResult.stderr || execResult.stdout || "Runner exited without output",
           error: execResult.stderr || execResult.stdout || "Runner exited without output",
         };
+
+      if (taskResult.success) {
+        await this.runtime.pullAndPersistSession(
+          sprite,
+          hostThreadDb,
+          p.repoFullName,
+          p.issueNumber,
+          allowedPublishBranch ?? undefined,
+        );
+      } else {
+        await this.runtime.quarantineFailedSession(
+          sprite,
+          hostThreadDb,
+          p.repoFullName,
+          p.issueNumber,
+          job.id,
+          taskResult.error ?? taskResult.response ?? "Task failed",
+        );
+      }
 
       await this.completeMentionTurn({
         job,
@@ -1300,13 +1321,25 @@ export class JobOrchestrator {
         this.deps.db.finalizeThreadMessagesForJob(job.id, "requeue");
         return;
       }
+      const message = error instanceof Error ? error.message : String(error);
+      if (spriteForCleanup && hostThreadDbForCleanup) {
+        await this.runtime
+          .quarantineFailedSession(
+            spriteForCleanup,
+            hostThreadDbForCleanup,
+            p.repoFullName,
+            p.issueNumber,
+            job.id,
+            message,
+          )
+          .catch(() => undefined);
+      }
       if (claimedRequests.length > 0 || claimedCandidates.length > 0) {
         this.deps.db.finalizeThreadMessagesForJob(job.id, "consumed");
       } else {
         this.deps.db.consumeDeliveryId(p.deliveryId, job.id);
       }
 
-      const message = error instanceof Error ? error.message : String(error);
       const durationMs = Date.now() - startedAt;
       this.deps.db.failJob(job.id, message, durationMs);
       this.logEvent("job_failed", {
@@ -1545,13 +1578,6 @@ export class JobOrchestrator {
       const hostThreadDb = this.deps.db.threadDbPath(p.owner, p.repo, p.issueNumber);
 
       const { sprite } = await this.deps.sprites.ensureSprite(p.repoFullName);
-      await this.runtime.pullAndPersistSession(
-        sprite,
-        hostThreadDb,
-        p.repoFullName,
-        p.issueNumber,
-        dispatchMeta?.allowedPublishBranch ?? undefined,
-      );
 
       const outputBuf = await sprite.readFile("/var/lib/pi-bot/output.json").catch(() => null);
       const parsedOutput = this.runtime.parseMatchingOutput(outputBuf, job, {
@@ -1572,6 +1598,25 @@ export class JobOrchestrator {
         response: fallbackError,
         error: fallbackError,
       };
+
+      if (taskResult.success) {
+        await this.runtime.pullAndPersistSession(
+          sprite,
+          hostThreadDb,
+          p.repoFullName,
+          p.issueNumber,
+          dispatchMeta?.allowedPublishBranch ?? undefined,
+        );
+      } else {
+        await this.runtime.quarantineFailedSession(
+          sprite,
+          hostThreadDb,
+          p.repoFullName,
+          p.issueNumber,
+          job.id,
+          taskResult.error ?? taskResult.response ?? "Task failed",
+        );
+      }
 
       await this.tokens.revokeForJob(job.id);
 
@@ -1659,15 +1704,26 @@ export class JobOrchestrator {
   }): Promise<void> {
     const { job, p, sprite, reason, failurePrefix } = input;
     const hostThreadDb = this.deps.db.threadDbPath(p.owner, p.repo, p.issueNumber);
-    await this.runtime.salvageSessionBeforeRestore(
-      sprite,
-      hostThreadDb,
-      p.repoFullName,
-      p.issueNumber,
-    );
+    const logTail = await this.runtime.readRunnerLogTail(sprite);
+    if (job.attempt >= this.deps.db.maxAttempts) {
+      await this.runtime.quarantineFailedSession(
+        sprite,
+        hostThreadDb,
+        p.repoFullName,
+        p.issueNumber,
+        job.id,
+        `${failurePrefix}${logTail ? `: ${logTail}` : ""}`,
+      );
+    } else {
+      await this.runtime.salvageSessionBeforeRestore(
+        sprite,
+        hostThreadDb,
+        p.repoFullName,
+        p.issueNumber,
+      );
+    }
     await this.tokens.revokeForJob(job.id);
 
-    const logTail = await this.runtime.readRunnerLogTail(sprite);
     if (job.attempt >= this.deps.db.maxAttempts) {
       await this.failDispatchedJobWithComment(
         job,

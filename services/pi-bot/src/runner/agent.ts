@@ -3,8 +3,9 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
+import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import {
   AssistantEntry,
   ConversationIdle,
@@ -62,6 +63,119 @@ const DEFAULT_TOKEN_TTL_MS = 55 * 60_000;
 export const DEFAULT_MAX_TOOL_CALLS_PER_MESSAGE = 64;
 export const DEFAULT_MAX_DUPLICATE_TOOL_CALLS_PER_MESSAGE = 8;
 export const DEFAULT_MAX_CONSECUTIVE_IDENTICAL_TOOL_TURNS = 8;
+export const DEFAULT_SOFT_CONTEXT_BUDGET_TOKENS = 120_000;
+export const DEFAULT_SOFT_CONTEXT_BUDGET_BYTES = 512 * 1024;
+export const DEFAULT_MAX_HANDOFFS_PER_RUN = 5;
+export const CONTEXT_BUDGET_TAG = "<context_budget_exceeded>";
+
+export interface ContextBudgetOptions {
+  readonly softMaxTokens?: number;
+  readonly softMaxBytes?: number;
+  readonly maxHandoffsPerRun?: number;
+}
+
+export function resolveSoftContextBudget(
+  contextWindow: number,
+  options?: ContextBudgetOptions,
+): {
+  readonly softMaxTokens: number;
+  readonly softMaxBytes: number;
+  readonly maxHandoffsPerRun: number;
+} {
+  const defaultTokens =
+    contextWindow > 0
+      ? Math.min(
+          DEFAULT_SOFT_CONTEXT_BUDGET_TOKENS,
+          Math.max(16_384, Math.floor(contextWindow * 0.65)),
+        )
+      : DEFAULT_SOFT_CONTEXT_BUDGET_TOKENS;
+  return {
+    softMaxTokens: Math.max(1, options?.softMaxTokens ?? defaultTokens),
+    softMaxBytes: Math.max(1, options?.softMaxBytes ?? DEFAULT_SOFT_CONTEXT_BUDGET_BYTES),
+    maxHandoffsPerRun: Math.max(1, options?.maxHandoffsPerRun ?? DEFAULT_MAX_HANDOFFS_PER_RUN),
+  };
+}
+
+function userMessageHasBudgetTag(message: Extract<Message, { readonly role: "user" }>): boolean {
+  if (typeof message.content === "string") {
+    return message.content.includes(CONTEXT_BUDGET_TAG);
+  }
+  return message.content.some(
+    (block) => block.type === "text" && block.text.includes(CONTEXT_BUDGET_TAG),
+  );
+}
+
+/**
+ * Check active prompt size against a proactive soft budget and, when exceeded,
+ * return an updated message list with an idempotent `<context_budget_exceeded>` reminder
+ * appended at the tail (preserving the system prompt prefix cache).
+ */
+export function applyContextBudgetNotice(
+  messages: readonly Message[],
+  options: {
+    readonly softMaxTokens: number;
+    readonly softMaxBytes: number;
+    readonly nowMs: number;
+  },
+): {
+  readonly messages: readonly Message[];
+  readonly estimatedTokens: number;
+  readonly serializedBytes: number;
+} | undefined {
+  if (messages.length === 0) return undefined;
+
+  const estimatedTokens = estimateContextTokens(messages).tokens;
+  let serializedBytes = 0;
+  try {
+    serializedBytes = Buffer.byteLength(JSON.stringify(messages), "utf8");
+  } catch {
+    serializedBytes = 0;
+  }
+
+  if (estimatedTokens < options.softMaxTokens && serializedBytes < options.softMaxBytes) {
+    return undefined;
+  }
+
+  const last = messages[messages.length - 1]!;
+  if (last.role === "user" && userMessageHasBudgetTag(last)) {
+    return undefined;
+  }
+
+  const notice = [
+    CONTEXT_BUDGET_TAG,
+    `Active context (~${estimatedTokens} tokens, ~${Math.round(serializedBytes / 1024)} KB) exceeded the soft budget (${options.softMaxTokens} tokens / ${Math.round(options.softMaxBytes / 1024)} KB).`,
+    "Before making other tool calls, call `context_handoff` with a concise continuity summary (progress, key files/edits, test outcomes, and exact next steps) to compact the active prompt to a fresh anchor while preserving full thread history.",
+    "</context_budget_exceeded>",
+  ].join("\n");
+
+  if (last.role === "user") {
+    const updatedLast: Message =
+      typeof last.content === "string"
+        ? { ...last, content: `${last.content}\n\n${notice}` }
+        : {
+            ...last,
+            content: [...last.content, { type: "text" as const, text: `\n\n${notice}` }],
+          };
+    return {
+      messages: [...messages.slice(0, -1), updatedLast],
+      estimatedTokens,
+      serializedBytes,
+    };
+  }
+
+  return {
+    messages: [
+      ...messages,
+      {
+        role: "user",
+        content: notice,
+        timestamp: options.nowMs,
+      },
+    ],
+    estimatedTokens,
+    serializedBytes,
+  };
+}
 
 export interface RunawayToolCallLimits {
   readonly maxToolCallsPerMessage?: number;
@@ -715,6 +829,7 @@ export async function executeAgentTask(
     readonly tokenRefreshMarginMs?: number;
     readonly progressPollIntervalMs?: number;
     readonly runawayToolCallLimits?: RunawayToolCallLimits;
+    readonly contextBudget?: ContextBudgetOptions;
     readonly railpackOutDir?: string;
     readonly fetchImpl?: typeof fetch;
   },
@@ -1084,6 +1199,74 @@ export async function executeAgentTask(
     },
   });
 
+  const contextBudget = resolveSoftContextBudget(
+    payload.gateway.contextWindow ?? 200_000,
+    options.contextBudget,
+  );
+  let handoffsUsed = 0;
+
+  const contextHandoffTool = defineTool({
+    name: "context_handoff",
+    description:
+      "Reset the active model prompt to a fresh continuity anchor while keeping full thread history in the durable log. Call this when context grows large, when switching phases, or when prompted by <context_budget_exceeded>.",
+    parameters: obj({
+      summary: str({
+        description:
+          "Concise continuity summary of progress so far, key files/symbols inspected or edited, test results, and exact next steps.",
+      }),
+      goal: opt(
+        str({
+          description: "Current task goal or issue objective to carry forward.",
+        }),
+      ),
+      openItems: opt(
+        str({
+          description: "Remaining tasks, blockers, or constraints to keep in mind.",
+        }),
+      ),
+    }),
+    replay: "unsafe",
+    execute: async (args) => {
+      const summary = typeof args.summary === "string" ? args.summary.trim() : "";
+      if (!summary) {
+        return {
+          isError: true,
+          output: [{ type: "text", text: "context_handoff requires a non-empty `summary`." }],
+        };
+      }
+      if (handoffsUsed >= contextBudget.maxHandoffsPerRun) {
+        return {
+          isError: true,
+          output: [
+            {
+              type: "text",
+              text: `Handoff limit (${contextBudget.maxHandoffsPerRun}) reached for this run. Finish the task or summarize your findings directly.`,
+            },
+          ],
+        };
+      }
+      handoffsUsed += 1;
+      const sections: string[] = [];
+      if (typeof args.goal === "string" && args.goal.trim().length > 0) {
+        sections.push(`## Goal\n${args.goal.trim()}`);
+      }
+      sections.push(`## Continuity Summary\n${summary}`);
+      if (typeof args.openItems === "string" && args.openItems.trim().length > 0) {
+        sections.push(`## Remaining / Open Items\n${args.openItems.trim()}`);
+      }
+      sections.push("Continue from this handoff anchor without re-reading already summarized context unless needed.");
+      return {
+        output: [
+          {
+            type: "text",
+            text: `Context handed off to a fresh anchor (${handoffsUsed}/${contextBudget.maxHandoffsPerRun}).`,
+          },
+        ],
+        control: { handoff: sections.join("\n\n") },
+      };
+    },
+  });
+
   let consecutiveIdenticalTurnKey: string | null = null;
   let consecutiveIdenticalTurnCount = 0;
   const maxConsecutiveIdenticalTurns = Math.max(
@@ -1094,9 +1277,23 @@ export async function executeAgentTask(
 
   const builtinExtension = defineExtension({
     name: "pi-bot",
-    tools: [githubApiTool, publishTool, requestPermissionsTool, ...mcpTools],
+    tools: [githubApiTool, publishTool, requestPermissionsTool, contextHandoffTool, ...mcpTools],
     hooks: [
       hook(GenerationTask, {
+        beforeRequest({ messages }, api) {
+          if (handoffsUsed >= contextBudget.maxHandoffsPerRun) {
+            return undefined;
+          }
+          const updated = applyContextBudgetNotice(messages, {
+            softMaxTokens: contextBudget.softMaxTokens,
+            softMaxBytes: contextBudget.softMaxBytes,
+            nowMs: api.now(),
+          });
+          if (!updated) {
+            return undefined;
+          }
+          return { messages: [...updated.messages] };
+        },
         afterResponse(message) {
           if (message.stopReason === "error" || message.stopReason === "aborted") {
             return;
@@ -1146,6 +1343,7 @@ export async function executeAgentTask(
             : `A short-lived repository-scoped GitHub token (\`GITHUB_TOKEN\` / \`GH_TOKEN\`) is available in \`bash\` for \`git\` (\`fetch\`/\`pull\`/\`push\`) and \`gh\`. Only push to \`${payload.allowedPublishBranch}\` or a direct stacked child \`${payload.allowedPublishBranch}-<name>\` (its PR base must be \`${payload.allowedPublishBranch}\`), and NEVER push to \`${payload.defaultBranch}\`.`,
           `Current task token permissions: \`${JSON.stringify(currentPermissions)}\`. If a \`gh\` or GitHub operation requires broader repository permissions (for example \`issues: write\`), call \`github_request_token_permissions\` with the exact minimal scopes and reason. If the request is denied, explain the needed scopes/reason to the user and ask them to reply with \`agree to appeal\` or \`授权\`.`,
           "Use `github_connector_api` for GitHub REST API reads via the Sprites GitHub Connector and `github_publish_changes` to commit, push, and open/update PRs.",
+          "Use `context_handoff` to compact long working context to a fresh anchor (while preserving durable history) when switching phases or prompted by `<context_budget_exceeded>`.",
           "Inspect files with `read`, make precise edits with `edit` or `write`, and verify changes with `bash`.",
         ].join("\n"),
       ),

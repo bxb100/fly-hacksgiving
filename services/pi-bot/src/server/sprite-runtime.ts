@@ -49,6 +49,31 @@ export interface SpriteJobLiveness {
 
 const STALE_RUNTIME_FILES_CMD =
   "rm -f /var/lib/pi-bot/output.json /var/lib/pi-bot/running.json /var/lib/pi-bot/runner.log /var/lib/pi-bot/session.sqlite /var/lib/pi-bot/session.sqlite-wal /var/lib/pi-bot/session.sqlite-shm";
+const CLEAR_SPRITE_SESSION_FILES_CMD =
+  "rm -f /var/lib/pi-bot/session.sqlite /var/lib/pi-bot/session.sqlite-wal /var/lib/pi-bot/session.sqlite-shm";
+const MAX_FAILED_SESSION_ARCHIVES_PER_THREAD = 3;
+
+async function listFailedSessionArchives(hostThreadDb: string): Promise<Array<{ readonly filePath: string; readonly jobId: number }>> {
+  const dir = path.dirname(hostThreadDb);
+  const prefix = `${path.basename(hostThreadDb)}.failed.job-`;
+  const suffix = ".sqlite";
+  try {
+    const entries = await fs.readdir(dir);
+    const archives: Array<{ readonly filePath: string; readonly jobId: number }> = [];
+    for (const name of entries) {
+      if (!name.startsWith(prefix) || !name.endsWith(suffix)) continue;
+      const rawId = name.slice(prefix.length, -suffix.length);
+      const jobId = Number.parseInt(rawId, 10);
+      if (Number.isInteger(jobId) && String(jobId) === rawId) {
+        archives.push({ filePath: path.join(dir, name), jobId });
+      }
+    }
+    archives.sort((a, b) => b.jobId - a.jobId);
+    return archives;
+  } catch {
+    return [];
+  }
+}
 
 async function writeFileAtomic(targetPath: string, data: Buffer): Promise<void> {
   const dir = path.dirname(targetPath);
@@ -442,7 +467,8 @@ export class SpriteRuntime {
   }
 
   /**
-   * Remove the control-plane durable thread SQLite database and any WAL/SHM sidecars.
+   * Remove the control-plane durable thread SQLite database, any WAL/SHM sidecars,
+   * and any archived failed-session snapshots for this thread.
    */
   async clearHostSession(hostThreadDb: string): Promise<boolean> {
     const existed = await fs
@@ -451,7 +477,66 @@ export class SpriteRuntime {
       .catch(() => false);
     await fs.rm(hostThreadDb, { force: true }).catch(() => undefined);
     await removeSqliteSidecars(hostThreadDb);
+    const archives = await listFailedSessionArchives(hostThreadDb);
+    for (const archive of archives) {
+      await fs.rm(archive.filePath, { force: true }).catch(() => undefined);
+    }
     return existed;
+  }
+
+  /**
+   * Archive a failed run's Sprite session without overwriting the healthy host thread DB,
+   * then clear `/var/lib/pi-bot/session.sqlite*` inside the Sprite so retries start clean.
+   */
+  async quarantineFailedSession(
+    sprite: SpriteInstance,
+    hostThreadDb: string,
+    repoFullName: string,
+    issueNumber: number,
+    jobId: number,
+    reason: string,
+  ): Promise<{ readonly quarantinedPath?: string; readonly clearedSpriteSession: boolean }> {
+    let quarantinedPath: string | undefined;
+    const failedSession = await sprite
+      .readFile("/var/lib/pi-bot/session.sqlite")
+      .catch(() => null);
+    if (
+      failedSession &&
+      failedSession.byteLength > 0 &&
+      failedSession.byteLength <= this.deps.env.sessionMaxBytes
+    ) {
+      const archivePath = `${hostThreadDb}.failed.job-${jobId}.sqlite`;
+      try {
+        await writeFileAtomic(archivePath, failedSession);
+        quarantinedPath = archivePath;
+        const archives = await listFailedSessionArchives(hostThreadDb);
+        for (const stale of archives.slice(MAX_FAILED_SESSION_ARCHIVES_PER_THREAD)) {
+          await fs.rm(stale.filePath, { force: true }).catch(() => undefined);
+        }
+        this.deps.logEvent("session_failed_quarantined", {
+          repo: repoFullName,
+          issue: issueNumber,
+          jobId,
+          bytes: failedSession.byteLength,
+          quarantinedPath: archivePath,
+          reason: redactSensitiveText(reason),
+        });
+      } catch {
+        quarantinedPath = undefined;
+      }
+    }
+
+    let clearedSpriteSession = false;
+    try {
+      await sprite.exec(CLEAR_SPRITE_SESSION_FILES_CMD, { timeoutMs: 5_000 });
+      clearedSpriteSession = true;
+    } catch {
+      clearedSpriteSession = false;
+    }
+    return {
+      ...(quarantinedPath ? { quarantinedPath } : {}),
+      clearedSpriteSession,
+    };
   }
 
   /**
