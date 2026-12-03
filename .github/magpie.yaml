@@ -17,7 +17,7 @@ reply:
     max_steers_per_turn: 3
 sync:
   interval_minutes: 3
-  library_etag: '"a1ec837fb6569c874c67176afd9d96d3"'
+  library_etag: '"9a8a54c3ec4c13e2ac643245d8a43a9a"'
   instructions_active: smvqrrepo
   skills:
     - gh-stack
