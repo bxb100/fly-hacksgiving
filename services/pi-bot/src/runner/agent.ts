@@ -21,7 +21,12 @@ import {
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { createCodingTools } from "@earendil-works/pi-durable/tools";
+import {
+  createBashTool,
+  createEditTool,
+  createReadTool,
+  createWriteTool,
+} from "@earendil-works/pi-durable/tools";
 import { bool, map, obj, oneOf, opt, type Schema, str, unsafe } from "@earendil-works/pi-schema";
 
 import { MagpieRemoteClient } from "../shared/magpie-client.js";
@@ -45,6 +50,7 @@ import {
 } from "./git-workspace.js";
 import { GitHubConnectorClient } from "./github-connector.js";
 import { createMagpieProvider } from "./provider.js";
+import { createRtkBashPrepare, RTK_AGENT_GUIDANCE, type RtkBashOptions } from "./rtk.js";
 
 const SUMMARY_PROMPT = `Your last turn ended without a text reply, and a reply is required: it is posted to the GitHub issue or pull request. Write a concise markdown reply summarizing:
 - What you inspected or changed (including file paths, commit/PR links if published)
@@ -523,6 +529,7 @@ function buildSanitizedShellEnv(
   delete merged.GIT_COMMITTER_EMAIL;
 
   Object.assign(merged, buildGitBashEnv(githubToken, remoteUrl, gitIdentity));
+  merged.RTK_TELEMETRY_DISABLED ??= "1";
   return merged;
 }
 
@@ -830,6 +837,7 @@ export async function executeAgentTask(
     readonly progressPollIntervalMs?: number;
     readonly runawayToolCallLimits?: RunawayToolCallLimits;
     readonly contextBudget?: ContextBudgetOptions;
+    readonly rtk?: RtkBashOptions;
     readonly railpackOutDir?: string;
     readonly fetchImpl?: typeof fetch;
   },
@@ -892,6 +900,8 @@ export async function executeAgentTask(
     payload.remoteUrl,
     payload.gitIdentity,
   );
+  const rtkEnabled =
+    options.rtk?.enabled ?? (payload.rtkEnabled !== false && shellEnv.RTK_DISABLED !== "1");
   const tokenManager = new GithubTokenManager(
     {
       ...(options.githubToken ? { githubToken: options.githubToken } : {}),
@@ -1344,6 +1354,7 @@ export async function executeAgentTask(
           `Current task token permissions: \`${JSON.stringify(currentPermissions)}\`. If a \`gh\` or GitHub operation requires broader repository permissions (for example \`issues: write\`), call \`github_request_token_permissions\` with the exact minimal scopes and reason. If the request is denied, explain the needed scopes/reason to the user and ask them to reply with \`agree to appeal\` or \`授权\`.`,
           "Use `github_connector_api` for GitHub REST API reads via the Sprites GitHub Connector and `github_publish_changes` to commit, push, and open/update PRs.",
           "Use `context_handoff` to compact long working context to a fresh anchor (while preserving durable history) when switching phases or prompted by `<context_budget_exceeded>`.",
+          ...(rtkEnabled ? [RTK_AGENT_GUIDANCE] : []),
           "Inspect files with `read`, make precise edits with `edit` or `write`, and verify changes with `bash`.",
         ].join("\n"),
       ),
@@ -1385,7 +1396,22 @@ export async function executeAgentTask(
   models.setProvider(createMagpieProvider(payload.gateway, options.magpieGatewayKey));
 
   const registry = createRegistry();
-  registry.install(createCodingTools());
+  const codingTools = defineExtension({
+    name: "coding-tools",
+    tools: [
+      createReadTool(),
+      createWriteTool(),
+      createEditTool(),
+      createBashTool({
+        prepare: createRtkBashPrepare({
+          ...options.rtk,
+          enabled: rtkEnabled,
+          env: options.rtk?.env ? { ...shellEnv, ...options.rtk.env } : shellEnv,
+        }),
+      }),
+    ],
+  });
+  registry.install(codingTools);
   registry.install(builtinExtension);
 
   await fs.mkdir(path.dirname(payload.sessionPath), { recursive: true });

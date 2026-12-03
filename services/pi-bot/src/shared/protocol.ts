@@ -137,6 +137,7 @@ export interface RunnerTaskPayload {
   readonly gateway: ResolvedGatewayConfig;
   readonly magpieDir?: string;
   readonly magpieMcpEnabled?: boolean;
+  readonly rtkEnabled?: boolean;
   readonly gitIdentity?: GitIdentity;
   readonly steerInboxDir?: string;
   readonly steerPollIntervalMs?: number;

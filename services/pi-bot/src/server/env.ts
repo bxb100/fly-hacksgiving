@@ -42,6 +42,7 @@ export interface BotEnv {
   readonly maxRuntimeSeconds: number;
   readonly spriteMaxRunAfterDisconnect: string;
   readonly railpackRunBuild: boolean;
+  readonly rtkEnabled: boolean;
   readonly concurrency: number;
   readonly jobMaxAttempts: number;
   readonly jobLeaseSeconds: number;
@@ -211,6 +212,7 @@ export function loadBotEnv(
     maxRuntimeSeconds,
     spriteMaxRunAfterDisconnect,
     railpackRunBuild: parseBool(env.RAILPACK_RUN_BUILD, false),
+    rtkEnabled: parseBool(env.BOT_RTK_ENABLED, true),
     concurrency: parsePositiveInt(env.PI_BOT_CONCURRENCY, 2),
     jobMaxAttempts: parsePositiveInt(env.PI_BOT_JOB_MAX_ATTEMPTS, 3),
     jobLeaseSeconds: parsePositiveInt(env.PI_BOT_LEASE_SECONDS, 900),

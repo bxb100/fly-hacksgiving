@@ -24,6 +24,7 @@ import type { GitHubAppClient } from "./github-app.js";
 import {
   FLY6PN_SETUP_VERSION,
   installSpriteToolkit,
+  RTK_SETUP_VERSION,
   waitForFly6pnReady,
   type SpriteExecOutput,
   type SpriteInstance,
@@ -147,6 +148,7 @@ export class SpriteRuntime {
     return createHash("sha256")
       .update(runnerBytes)
       .update(`fly6pn:${FLY6PN_SETUP_VERSION}`)
+      .update(`rtk:${RTK_SETUP_VERSION}`)
       .digest("hex")
       .slice(0, 24);
   }

@@ -304,6 +304,8 @@ describe("Sprites adapter & toolkit", () => {
     );
     expect(execCommands[0]).toContain("ln -sf \"$MISE_NODE\" /usr/local/bin/node");
     expect(execCommands[0]).toContain("curl -fsSL https://railpack.com/install.sh | sudo sh");
+    expect(execCommands[0]).toContain("https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh");
+    expect(execCommands[0]).toContain('ln -sf "$RTK_BIN" /usr/local/bin/rtk');
     expect(written.has("/opt/pi-bot/sprites-fly6pn-install.sh")).toBe(true);
     const fly6pnCmd = execCommands.find((cmd) => cmd.includes("sprites-fly6pn-install.sh"));
     expect(fly6pnCmd).toBeDefined();

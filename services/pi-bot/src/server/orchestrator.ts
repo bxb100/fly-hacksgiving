@@ -1111,6 +1111,7 @@ export class JobOrchestrator {
         gateway: gatewayConfig,
         magpieDir: "/opt/pi-bot/magpie",
         magpieMcpEnabled: true,
+        rtkEnabled: this.deps.env.rtkEnabled,
         gitIdentity,
         ...(inFlightMode === "steer" ? { steerInboxDir: steerDir } : {}),
         ...(useAsyncDispatch

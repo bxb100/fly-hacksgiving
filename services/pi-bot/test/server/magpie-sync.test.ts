@@ -203,6 +203,7 @@ describe("MagpieSyncManager (Renovate-style onboarding & drift PRs)", () => {
       maxRuntimeSeconds: 0,
       spriteMaxRunAfterDisconnect: "24h",
       railpackRunBuild: false,
+      rtkEnabled: true,
       concurrency: 1,
       jobMaxAttempts: 3,
       jobLeaseSeconds: 900,
