@@ -57,7 +57,7 @@ describe("ensurePullRequestViaApi", () => {
     const listUrl =
       "https://api.github.com/repos/acme/app/pulls?state=open&head=acme%3Api-bot%2Fissue-1";
     const { calls, impl } = fakeFetch(
-      new Map([[`GET ${listUrl}`, { status: 200, body: [{ number: 7, html_url: "u7" }]] }]),
+      new Map([[`GET ${listUrl}`, { status: 200, body: [{ number: 7, html_url: "u7" }] }]]),
     );
 
     const pr = await ensurePullRequestViaApi({ ...baseOptions, fetchImpl: impl });
